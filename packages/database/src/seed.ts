@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { prisma } from './client.js';
 import { loadDataset } from './dataset-loader.js';
+import { insertSeedBatches } from './seed-batches.js';
 import { createLogger } from '@twiggy/shared';
 
 // Load DATABASE_URL from .env.local / .env when invoked via npm workspaces (no extra dependency)
@@ -35,63 +36,26 @@ async function main() {
 
   const startedAt = Date.now();
 
-  // Upsert restaurants in batches inside transactions (idempotent & repeatable)
+  // Each createMany call is atomic and skips IDs already committed by an earlier run.
   const R_BATCH = 40;
-  for (let i = 0; i < restaurants.length; i += R_BATCH) {
-    const batch = restaurants.slice(i, i + R_BATCH);
-    await prisma.$transaction(
-      batch.map((r) =>
-        prisma.restaurant.upsert({
-          where: { id: r.id },
-          update: {
-            name: r.name,
-            city: r.city,
-            cuisine: r.cuisine,
-            description: r.description,
-            rawDescription: r.rawDescription,
-            descriptionFlagged: r.descriptionFlagged,
-            securityFlags: r.securityFlags,
-            lat: r.lat,
-            lng: r.lng,
-            rating: r.rating,
-            openHours: r.openHours,
-            isOpen: r.isOpen,
-            priceBand: r.priceBand,
-          },
-          create: r,
-        }),
-      ),
-    );
-  }
+  const restaurantInsert = await insertSeedBatches(
+    'Restaurant',
+    restaurants,
+    R_BATCH,
+    async (batch) =>
+      (await prisma.restaurant.createMany({ data: batch, skipDuplicates: true })).count,
+    (progress) => logger.info('Restaurant seed batch committed', { ...progress }),
+  );
 
-  // Upsert dishes in batches (preserves exact IDs D0001..D3000)
+  // Keep batches bounded so each remote PostgreSQL insert remains a small atomic statement.
   const D_BATCH = 100;
-  for (let i = 0; i < dishes.length; i += D_BATCH) {
-    const batch = dishes.slice(i, i + D_BATCH);
-    await prisma.$transaction(
-      batch.map((d) =>
-        prisma.dish.upsert({
-          where: { id: d.id },
-          update: {
-            restaurantId: d.restaurantId,
-            name: d.name,
-            vegType: d.vegType,
-            jainFriendly: d.jainFriendly,
-            spiceLevel: d.spiceLevel,
-            allergens: d.allergens,
-            allergensKnown: d.allergensKnown,
-            ingredients: d.ingredients,
-            ingredientsKnown: d.ingredientsKnown,
-            pricePaise: d.pricePaise,
-            prepMinutes: d.prepMinutes,
-            rating: d.rating,
-            isAvailable: d.isAvailable,
-          },
-          create: d,
-        }),
-      ),
-    );
-  }
+  const dishInsert = await insertSeedBatches(
+    'Dish',
+    dishes,
+    D_BATCH,
+    async (batch) => (await prisma.dish.createMany({ data: batch, skipDuplicates: true })).count,
+    (progress) => logger.info('Dish seed batch committed', { ...progress }),
+  );
 
   const [restaurantCount, dishCount, closedCount, flaggedCount] = await Promise.all([
     prisma.restaurant.count(),
@@ -100,8 +64,16 @@ async function main() {
     prisma.restaurant.count({ where: { descriptionFlagged: true } }),
   ]);
 
+  if (restaurantCount !== restaurants.length || dishCount !== dishes.length) {
+    throw new Error(
+      `Seed count verification failed: expected ${restaurants.length} restaurants and ${dishes.length} dishes, found ${restaurantCount} and ${dishCount}`,
+    );
+  }
+
   logger.info('Database seed complete', {
     durationMs: Date.now() - startedAt,
+    restaurantsInserted: restaurantInsert.insertedCount,
+    dishesInserted: dishInsert.insertedCount,
     restaurantCount,
     dishCount,
     closedCount,
@@ -111,8 +83,17 @@ async function main() {
 
 main()
   .catch((err) => {
-    logger.error('Database seed failed', { error: err instanceof Error ? err.message : String(err) });
-    process.exit(1);
+    const cause = err instanceof Error ? err.cause : undefined;
+    const causeCode =
+      cause && typeof cause === 'object' && 'code' in cause && typeof cause.code === 'string'
+        ? cause.code
+        : undefined;
+    logger.error('Database seed failed', {
+      error: err instanceof Error ? err.message : 'Unknown seed failure',
+      causeName: cause instanceof Error ? cause.name : undefined,
+      causeCode,
+    });
+    process.exitCode = 1;
   })
   .finally(async () => {
     await prisma.$disconnect();

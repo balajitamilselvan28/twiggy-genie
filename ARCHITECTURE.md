@@ -18,7 +18,7 @@ flowchart LR
 
 ### 1. Monorepo Modularity
 - **`packages/shared`**: Single source of truth for Zod validation schemas, DTO types, integer-paise money arithmetic, deterministic Haversine ETA, dietary/allergen normalization & guardrail evaluation, prompt-injection sanitization, order lifecycle state machine, and structured redacted JSON logging.
-- **`packages/database`**: Real PostgreSQL Prisma schema (`users`, `user_profiles`, `restaurants`, `dishes`, `carts`, `cart_items`, `orders`, `order_items`, `order_confirmations`, `order_status_history`), robust dataset loader, and idempotent batched upsert seed script.
+- **`packages/database`**: Real PostgreSQL Prisma schema (`users`, `user_profiles`, `restaurants`, `dishes`, `carts`, `cart_items`, `orders`, `order_items`, `order_confirmations`, `order_status_history`), robust dataset loader, and idempotent bounded-batch seed script using `createMany(skipDuplicates: true)`. Each batch commits atomically; reruns skip committed IDs, report progress, and verify final counts.
 - **`apps/mcp-server`**: Standalone Streamable HTTP server using `@modelcontextprotocol/sdk` (`McpServer` + `StreamableHTTPServerTransport`). Also exports `createMcpRouter(gateway)` so `apps/api` mounts `/mcp` directly for single-service Render deployments.
 - **`apps/api`**: Express API hosting auth, `/api/eval/token`, catalog, cart, order confirmation & lifecycle, SSE Genie agent, and mounted `/mcp`.
 - **`apps/web`**: Next.js 15 App Router frontend with live SSE streaming, real tool-call traces, cart panel, explicit confirmation preview, profile preferences, and order tracking.
@@ -44,6 +44,7 @@ etaMinutes    = dish.prepMinutes + travelMinutes
 - Maps dataset `veg_type: "egg"` cleanly to user diet `"eggetarian"`.
 - Normalizes plural/alias allergen names (e.g., `"peanuts"` → `"peanut"`, `"prawns"` → `"shellfish"`).
 - Tracks `allergensKnown` and `ingredientsKnown` booleans so missing allergen metadata is never treated as proof of safety.
+- Neon verification matched all **120 restaurants** and **3,000 dishes** to the source IDs and dataset fields, with no duplicate IDs or orphaned dishes.
 
 ### 5. Order Lifecycle (Zero Background Worker Required)
 States: `PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED` (or `CANCELLED` while in `PLACED`/`ACCEPTED`).

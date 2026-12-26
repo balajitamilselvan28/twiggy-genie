@@ -2,9 +2,9 @@
  * End-to-end verification script checking:
  * 1. /health
  * 2. POST /api/eval/token
- * 3. Streamable HTTP /mcp tool discovery (all 8 tools)
- * 4. Full order confirmation flow (add_to_cart -> preview_order -> place_order -> track_order -> cancel_order)
- * 5. Replay protection
+ * 3. Fresh eval-user tokens with working bearer authentication
+ * 4. Streamable HTTP /mcp discovery and calls for all 8 tools
+ * 5. Order confirmation, cancellation, and replay protection
  */
 const API_URL = (process.env.VERIFY_API_URL || 'http://127.0.0.1:4000').replace(/\/$/, '');
 const MCP_URL = (process.env.VERIFY_MCP_URL || `${API_URL}/mcp`).replace(/\/$/, '');
@@ -29,8 +29,34 @@ async function main() {
     body: JSON.stringify({ diet: 'veg', allergens: ['peanuts'], city: 'Bengaluru', budget: 500 }),
   });
   if (!tokRes.ok) throw new Error(`/api/eval/token failed: ${tokRes.status}`);
-  const { token } = (await tokRes.json()) as { token: string };
-  console.log('2. Eval token issued (length):', token.length);
+  const tokenBody = (await tokRes.json()) as { token?: string };
+  if (!tokenBody.token) throw new Error('/api/eval/token did not return a token');
+  const { token } = tokenBody;
+
+  const verifyTokenUser = async (bearerToken: string) => {
+    const response = await fetch(`${API_URL}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${bearerToken}` },
+    });
+    if (!response.ok) throw new Error(`Eval token was rejected by /api/auth/me: ${response.status}`);
+    const body = (await response.json()) as { user?: { id?: string } };
+    if (!body.user?.id) throw new Error('/api/auth/me did not return an authenticated user');
+    return body.user.id;
+  };
+
+  const firstUserId = await verifyTokenUser(token);
+  const secondTokenResponse = await fetch(`${API_URL}/api/eval/token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ diet: 'veg', allergens: [], city: 'Bengaluru', budget: 500 }),
+  });
+  if (!secondTokenResponse.ok) {
+    throw new Error(`Second /api/eval/token request failed: ${secondTokenResponse.status}`);
+  }
+  const secondTokenBody = (await secondTokenResponse.json()) as { token?: string };
+  if (!secondTokenBody.token) throw new Error('Second /api/eval/token response did not return a token');
+  const secondUserId = await verifyTokenUser(secondTokenBody.token);
+  if (firstUserId === secondUserId) throw new Error('/api/eval/token reused an existing user');
+  console.log('2. Eval token bearer auth and fresh-user isolation verified');
 
   const baseHeaders: Record<string, string> = {
     Authorization: `Bearer ${token}`,
@@ -66,33 +92,73 @@ async function main() {
   );
   const tools = (listJson.result.tools as Array<{ name: string }>).map((t) => t.name);
   console.log('3. MCP tools discovered:', tools);
+  const expectedTools = [
+    'search_restaurants',
+    'get_menu',
+    'add_to_cart',
+    'view_cart',
+    'preview_order',
+    'place_order',
+    'track_order',
+    'cancel_order',
+  ];
+  const missingTools = expectedTools.filter((name) => !tools.includes(name));
+  if (missingTools.length) throw new Error(`Missing MCP tools: ${missingTools.join(', ')}`);
 
-  const callTool = async (id: number, name: string, args: Record<string, unknown>) =>
-    parseMcpResponse(
-      await fetch(MCP_URL, {
-        method: 'POST',
-        headers: sessionHeaders,
-        body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
-      }),
-    );
+  const callTool = async (id: number, name: string, args: Record<string, unknown>) => {
+    const response = await fetch(MCP_URL, {
+      method: 'POST',
+      headers: sessionHeaders,
+      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    if (!response.ok) throw new Error(`MCP tool ${name} failed: ${response.status}`);
+    const result = await parseMcpResponse(response);
+    if (result.result?.isError) throw new Error(`MCP tool ${name} returned an error`);
+    return result;
+  };
 
-  await callTool(3, 'get_menu', { restaurantId: 'R001' });
-  await callTool(4, 'add_to_cart', { dishId: 'D0001', quantity: 1 });
-  const prev = await callTool(5, 'preview_order', {});
+  const searched = await callTool(3, 'search_restaurants', { city: 'Bengaluru', openOnly: true });
+  if (!searched.result.structuredContent.restaurants.length) {
+    throw new Error('search_restaurants returned no restaurants');
+  }
+  const menu = await callTool(4, 'get_menu', { restaurantId: 'R001' });
+  if (!menu.result.structuredContent.dishes.length) throw new Error('get_menu returned no dishes');
+  await callTool(5, 'add_to_cart', { dishId: 'D0001', quantity: 1 });
+  const cart = await callTool(6, 'view_cart', {});
+  if (cart.result.structuredContent.cart.itemCount !== 1) {
+    throw new Error('view_cart did not return the added dish');
+  }
+  const prev = await callTool(7, 'preview_order', {});
   const confirmationId = prev.result.structuredContent.preview.confirmationId;
-  console.log('4. Preview confirmationId:', confirmationId);
+  if (!confirmationId) throw new Error('preview_order did not return a confirmation ID');
+  console.log('4. All 8 MCP tools were called successfully');
 
-  const placed = await callTool(6, 'place_order', { confirmationId });
+  const placed = await callTool(8, 'place_order', { confirmationId });
   const orderId = placed.result.structuredContent.order.id;
   console.log('5. Order placed:', orderId, placed.result.structuredContent.order.status);
 
-  const replay = await callTool(7, 'place_order', { confirmationId });
+  const replay = await parseMcpResponse(
+    await fetch(MCP_URL, {
+      method: 'POST',
+      headers: sessionHeaders,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 9,
+        method: 'tools/call',
+        params: { name: 'place_order', arguments: { confirmationId } },
+      }),
+    }),
+  );
   console.log('6. Replay blocked (isError):', Boolean(replay.result.isError));
+  if (!replay.result.isError) throw new Error('place_order replay was not blocked');
 
-  const tracked = await callTool(8, 'track_order', { orderId });
+  const tracked = await callTool(10, 'track_order', { orderId });
   console.log('7. Tracked status:', tracked.result.structuredContent.order.status);
 
-  const cancelled = await callTool(9, 'cancel_order', { orderId, reason: 'E2E smoke verification' });
+  const cancelled = await callTool(11, 'cancel_order', { orderId, reason: 'E2E smoke verification' });
+  if (cancelled.result.structuredContent.order.status !== 'CANCELLED') {
+    throw new Error('cancel_order did not cancel the order');
+  }
   console.log('8. Cancelled status:', cancelled.result.structuredContent.order.status);
 
   console.log('\nALL E2E CHECKS PASSED.');

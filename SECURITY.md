@@ -22,6 +22,7 @@
    - Prevents **cross-user confirmation** (`CONFIRMATION_FORBIDDEN`)
    - Prevents **expiration bypass** (`CONFIRMATION_EXPIRED`)
    - Prevents **concurrent duplicate orders** (only one request gets `count === 1`)
+   - Uses a bounded 15-second interactive transaction timeout and 10-second connection wait to accommodate Neon pooled-connection latency without weakening Serializable isolation or confirmation checks.
 4. Inside the same transaction, `place_order` recomputes the canonical snapshot hash using `crypto.timingSafeEqual`, revalidates restaurant `isOpen`, dish availability, dietary rules, allergen rules, and fresh DB prices (`PRICE_CHANGED`). Any failure rolls back the transaction.
 5. Orders exceeding **₹2,000** (`200000` paise) require explicit `highValueConfirmed: true` (`HIGH_VALUE_APPROVAL_REQUIRED`).
 

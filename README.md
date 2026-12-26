@@ -6,6 +6,8 @@ A full-stack food-ordering platform combining:
 2. **Twiggy MCP Server** (`apps/mcp-server` & mounted at `/mcp` on `apps/api`): Genuine remote **Streamable HTTP** MCP server built with the official `@modelcontextprotocol/sdk`, authenticated via `Authorization: Bearer <token>`, exposing all 8 typed tools.
 3. **Genie AI Web Application** (`apps/web`): Next.js 15 + React + Tailwind CSS frontend with SSE-streamed Genie chat, real MCP tool-call traces, live cart, explicit order confirmation preview (including renewed approval above ₹2,000), profile preferences, and order tracking.
 
+**GitHub:** [balajitamilselvan28/twiggy-genie](https://github.com/balajitamilselvan28/twiggy-genie)
+
 ## Monorepo Layout
 
 ```
@@ -31,21 +33,25 @@ npm install
 
 ### 2. Configure Environment
 
-Copy `.env.example` to `.env` and fill in your values:
+Copy `.env.example` to `.env.local` at the repository root and fill in your values. `.env.local` is ignored by Git; never commit database URLs, passwords, API keys, or Neon credentials.
 
 - `DATABASE_URL`: PostgreSQL connection string (Neon / local Postgres / Render Postgres).
 - `JWT_SECRET`: Strong random secret (min 32 characters).
 - `OPENAI_API_KEY` *(optional)*: Enables OpenAI native tool calling for Genie. When unset, Genie runs a clearly labeled deterministic local planner that invokes the **exact same genuine MCP tools**.
+- `ENABLE_IN_MEMORY_FALLBACK=false`: Required for PostgreSQL-backed API verification and production.
 
 ### 3. Database Setup & Seed (PostgreSQL)
 
 ```bash
 npm run db:generate
-npm run db:push
 npm run db:seed
 ```
 
-The repeatable seed script imports all **120 restaurants** (`R001`–`R120`) and **3,000 dishes** (`D0001`–`D3000`) while preserving original IDs, converting rupee prices to integer paise, normalizing allergens, and flagging/sanitizing prompt-injection text in restaurant descriptions.
+For a **new** database only, review the Prisma schema and run `npm run db:push` before seeding. Do not push the schema to an existing database unless a schema change is intended and reviewed.
+
+The repeatable seed script inserts all **120 restaurants** (`R001`–`R120`) and **3,000 dishes** (`D0001`–`D3000`) in bounded batches. It uses `createMany(skipDuplicates: true)`, so reruns safely skip IDs already committed instead of replacing existing records; each committed batch is logged, and final table counts are checked. It preserves source fields, converts rupee prices to integer paise, normalizes allergens, and flags/sanitizes prompt-injection text in restaurant descriptions.
+
+The configured Neon PostgreSQL database was directly verified with **120 restaurants and 3,000 dishes**, exact source ID sets and fields, **0 duplicate IDs**, **0 orphaned dishes**, and all 120 restaurants represented in the source menu data. The API health check reported `mode: postgresql`.
 
 > **Local demo without PostgreSQL:** Set `ENABLE_IN_MEMORY_FALLBACK="true"` in your environment to boot using the real `datasets/*.json` records in memory. Production deployments must keep this `false` and use PostgreSQL.
 

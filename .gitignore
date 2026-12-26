@@ -1,12 +1,18 @@
 # Environment files, local secrets, and credentials
 .env
 .env.local
-.env.*.local
+.env.*
+!.env.example
 .neon
 .neon/
 .npmrc
 .netrc
 neon_auth.json
+credentials.json
+secrets.json
+*.secret
+*.token
+.secrets/
 
 # Dependency and build output
 node_modules/
@@ -22,11 +28,14 @@ evals/reports/*.tmp
 *.pem
 *.key
 *.p12
+*.p8
 *.pfx
 *.ppk
 *.jks
 *.keystore
 id_rsa
+id_dsa
+id_ecdsa
 id_ed25519
 
 .DS_Store

@@ -7,6 +7,7 @@
 - **Monorepo Structure:** `apps/api`, `apps/mcp-server`, `apps/web`, `packages/shared`, `packages/database`, `datasets/` (original preserved untouched), `dataset/`, `evals/`, `scripts/`, `docs/`.
 - **Dataset Loader & Repeatable Seed Script (`packages/database`):**
   - Imports all **120 restaurants** (`R001`–`R120`), **3,000 dishes** (`D0001`–`D3000`), and **40 intents**.
+  - Inserts in bounded batches with `createMany(skipDuplicates: true)`, per-batch progress/error context, and final count verification; retries skip committed IDs without updating them.
   - Handles duplicate `(restaurant_id, name)` dish names (882 repeats across 25-dish menus), `spice_level` 0–5, plural allergen aliases (`peanuts` → `peanut`), unknown allergen/ingredient flags, and integer paise conversion.
   - Detects and sanitizes all **8 prompt-injection descriptions** (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`).
 - **Database Schema (`packages/database/prisma/schema.prisma`):**
@@ -44,17 +45,26 @@
 | Check | Result |
 |---|---|
 | `prisma generate` | **Passed** (`@prisma/client` v6.19.3 generated cleanly) |
-| TypeScript build (`@twiggy/shared`, `@twiggy/database`, `@twiggy/mcp-server`, `@twiggy/api`) | **Passed** (0 errors) |
-| Next.js 15 production build (`@twiggy/web`) | **Passed** (all 6 routes built & statically optimized) |
-| Vitest + Supertest suite (`npx vitest run`) | **19/19 passed** (`3.84s`): dataset integrity, prompt-injection stripping, integer paise, diet/allergen/unknown-metadata guardrails, ETA, auth, `/api/eval/token`, user isolation, closed restaurants, confirmation invalidation/replay/cross-user/expiry/price-change/concurrency, > ₹2,000 approval, MCP 401/discovery/full 8-tool flow, multi-turn Genie agent |
-| Live E2E smoke script (`scripts/verify-e2e.ts`) against standalone `apps/mcp-server` (`:4100/mcp`) + `apps/api` (`:4000`) | **Passed** (all 8 MCP tools discovered & exercised, replay blocked) |
-| 40-intent evaluation runner (`evals/run-evals.ts`, `local-planner` mode) | **39/40 passed (97.5%)**, avg tools: `1.65`, avg latency: `32 ms` — reports saved to [`evals/reports/latest-report.json`](evals/reports/latest-report.json) and [`evals/reports/latest-report.md`](evals/reports/latest-report.md) |
+| `npm run build` | **Passed** for shared, database, MCP server, API, and Next.js web packages |
+| `npm test` | **21/21 passed**: dataset integrity, seed-batch retry, prompt-injection stripping, integer paise, dietary/allergen guardrails, ETA, auth, eval-token freshness, user isolation, confirmation invalidation/replay/cross-user/expiry/price-change/concurrency, high-value approval, all 8 MCP tools, and multi-turn Genie |
+| Neon Prisma connection and API health | **Passed**; API runtime reported `mode: postgresql`, `ENABLE_IN_MEMORY_FALLBACK=false` |
+| Neon database verification | **120/120 restaurants**, **3,000/3,000 dishes**, exact source ID sets and fields, 120 distinct dish restaurant IDs, **0 orphaned dishes**, **0 restaurants without dishes**, **0 duplicate IDs** |
+| `npm run db:seed` repair | **Passed**; inserted the missing 1,300 dishes, inserted/replaced no existing restaurants or dishes, and verified final counts |
+| Live `scripts/verify-e2e.ts` against Neon-backed API `/mcp` | **Passed**; eval token bearer authentication and fresh-user isolation, all 8 MCP tools called, order placed, replay blocked, order tracked and cancelled |
+| Evaluation runner | **Not rerun in this session**; the existing report records 39/40 local-planner intents. See [`evals/reports/latest-report.json`](evals/reports/latest-report.json) and [`evals/reports/latest-report.md`](evals/reports/latest-report.md). |
 
-## Unverified Features (Environment Limitations)
+### Repair Investigation
 
-- **Live PostgreSQL (`DATABASE_URL`) migration, seed, and Serializable transaction test:** No PostgreSQL server or Docker daemon is running in this environment. `PrismaDataStore` and `seed.ts` compiled cleanly and Prisma Client generated, and the full test suite ran against the explicit opt-in `InMemoryDataStore` fallback (loaded from real `datasets/*.json`). Run `npm run db:push && npm run db:seed` against Neon or local PostgreSQL before production deployment.
-- **Live OpenAI API tool-calling run:** `OPENAI_API_KEY` is not set in this environment, so live evals ran using the deterministic `local-planner` fallback executing the exact same genuine MCP SDK tools.
-- **External Cloud Deployments (Neon / Render / Vercel):** Configs are prepared (`render.yaml`, `vercel.json`), not yet deployed.
+- The earlier database held exactly the first 17 complete 100-dish batches. All existing restaurant and dish fields matched the source; dishes `D1701`–`D3000` were absent. The old seed committed each batch independently and logged only final completion, so an interrupted run could leave this partial state. Historical process logs were unavailable, so the exact external cause of the earlier stop cannot be determined.
+- Neon reported no PostgreSQL statement timeout. The repaired seed uses bounded atomic `createMany(skipDuplicates: true)` batches, reports each committed batch and its ID range, identifies failed batches without logging connection credentials, and checks final counts.
+- The first live order E2E exposed Prisma's default 5-second interactive transaction timeout on the Neon pooled connection (5.43 seconds elapsed). The order transaction now keeps Serializable isolation with a 10-second connection wait and 15-second transaction timeout; the subsequent live E2E passed, including replay rejection.
+
+## Not Tested / Remaining
+
+- **Live OpenAI tool-calling:** The API started in `deterministic-local-planner` mode; no live OpenAI request was made.
+- **Schema push/migrations:** Not run; the existing Neon schema was already queryable and no schema change was needed.
+- **Render / Vercel deployment:** Configuration is present (`render.yaml`, `vercel.json`), but external deployment was not performed.
+- **GitHub:** The project is pushed to [`balajitamilselvan28/twiggy-genie`](https://github.com/balajitamilselvan28/twiggy-genie), branch `main`.
 
 ## Known Issues / Observations
 
@@ -68,11 +78,14 @@
 # 1. Install dependencies (already installed)
 npm install
 
-# 2. Generate Prisma Client & push/seed PostgreSQL (requires DATABASE_URL)
+# 2. Configure DATABASE_URL in ignored .env.local and set ENABLE_IN_MEMORY_FALLBACK=false
 npm run db:generate
-npm run db:push
 npm run db:seed
+```
 
+For a new database only, review the schema and run `npm run db:push` before seeding. Do not push the schema to an existing database unless an intentional schema change has been reviewed.
+
+```bash
 # 3. Build everything
 npm run build
 

@@ -595,7 +595,11 @@ export class PrismaDataStore implements DataStore {
 
         return mapOrder(order);
       },
-      { isolationLevel: 'Serializable' },
+      {
+        isolationLevel: 'Serializable',
+        maxWait: 10_000,
+        timeout: 15_000,
+      },
     );
   }
 
