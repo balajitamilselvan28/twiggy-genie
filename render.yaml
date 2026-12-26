@@ -1,0 +1,40 @@
+services:
+  - type: web
+    name: twiggy-genie-api
+    env: node
+    region: singapore
+    plan: free
+    buildCommand: npm install && npm run db:generate && npm run build:backend
+    startCommand: npm run start:api
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-4o-mini
+      - key: CORS_ORIGINS
+        sync: false
+      - key: ENABLE_IN_MEMORY_FALLBACK
+        value: "false"
+
+  - type: web
+    name: twiggy-genie-mcp
+    env: node
+    region: singapore
+    plan: free
+    buildCommand: npm install && npm run build --workspace=@twiggy/shared && npm run build --workspace=@twiggy/mcp-server
+    startCommand: npm run start:mcp
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: COMMERCE_API_URL
+        sync: false
+      - key: CORS_ORIGINS
+        value: "*"

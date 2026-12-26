@@ -1,0 +1,33 @@
+# Environment files, local secrets, and credentials
+.env
+.env.local
+.env.*.local
+.neon
+.neon/
+.npmrc
+.netrc
+neon_auth.json
+
+# Dependency and build output
+node_modules/
+.next/
+dist/
+build/
+*.log
+*.tsbuildinfo
+coverage/
+evals/reports/*.tmp
+
+# Private keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+*.ppk
+*.jks
+*.keystore
+id_rsa
+id_ed25519
+
+.DS_Store
+Thumbs.db

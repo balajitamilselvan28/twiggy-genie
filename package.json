@@ -1,0 +1,42 @@
+{
+  "name": "twiggy-genie",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Twiggy Genie - Order Food from Any AI Assistant, Over MCP",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace=@twiggy/shared && npm run build --workspace=@twiggy/database && npm run build --workspace=@twiggy/mcp-server && npm run build --workspace=@twiggy/api && npm run build --workspace=@twiggy/web",
+    "build:backend": "npm run build --workspace=@twiggy/shared && npm run build --workspace=@twiggy/database && npm run build --workspace=@twiggy/mcp-server && npm run build --workspace=@twiggy/api",
+    "db:generate": "npm run generate --workspace=@twiggy/database",
+    "db:push": "npm run push --workspace=@twiggy/database",
+    "db:migrate": "npm run migrate --workspace=@twiggy/database",
+    "db:seed": "npm run seed --workspace=@twiggy/database",
+    "dev:api": "npm run dev --workspace=@twiggy/api",
+    "dev:mcp": "npm run dev --workspace=@twiggy/mcp-server",
+    "dev:web": "npm run dev --workspace=@twiggy/web",
+    "start:api": "npm run start --workspace=@twiggy/api",
+    "start:mcp": "npm run start --workspace=@twiggy/mcp-server",
+    "start:web": "npm run start --workspace=@twiggy/web",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "evals": "tsx evals/run-evals.ts",
+    "verify:e2e": "tsx scripts/verify-e2e.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@neon/config": "^1.19.0",
+    "@neon/env": "^2.2.0"
+  }
+}
