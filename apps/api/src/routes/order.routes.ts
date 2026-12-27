@@ -1,5 +1,10 @@
 import { Router, type RequestHandler } from 'express';
-import { CancelOrderSchema, PlaceOrderSchema, PreviewOrderSchema } from '@twiggy/shared';
+import {
+  CancelOrderSchema,
+  OrderApprovalSchema,
+  PlaceOrderSchema,
+  PreviewOrderSchema,
+} from '@twiggy/shared';
 import type { OrderService } from '../services/order.service.js';
 
 export function createOrderRouter(orderService: OrderService, requireAuth: RequestHandler): Router {
@@ -10,6 +15,20 @@ export function createOrderRouter(orderService: OrderService, requireAuth: Reque
       const input = PreviewOrderSchema.parse(req.body ?? {});
       const preview = await orderService.previewOrder(req.authUser!, input);
       res.json({ preview });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/orders/confirmations/:id/approve', requireAuth, async (req, res, next) => {
+    try {
+      const input = OrderApprovalSchema.parse(req.body);
+      const approval = await orderService.approveOrder(
+        req.authUser!,
+        String(req.params.id),
+        input.step,
+      );
+      res.json({ approval });
     } catch (err) {
       next(err);
     }

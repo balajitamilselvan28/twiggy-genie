@@ -9,7 +9,13 @@ export type OrderStatus =
   | 'DELIVERED'
   | 'CANCELLED';
 
-export type ConfirmationStatus = 'PENDING' | 'CONSUMED' | 'EXPIRED' | 'INVALIDATED';
+export type ConfirmationStatus =
+  | 'PENDING'
+  | 'APPROVED'
+  | 'HIGH_VALUE_APPROVED'
+  | 'CONSUMED'
+  | 'EXPIRED'
+  | 'INVALIDATED';
 
 export type GenieConversationState =
   | 'IDLE'
@@ -164,6 +170,10 @@ export interface CartSummaryDTO {
 export interface OrderPreviewDTO {
   confirmationId: string;
   status: ConfirmationStatus;
+  approvedAt: string | null;
+  approvedTotalPaise: number | null;
+  highValueApprovedAt: string | null;
+  highValueApprovedTotalPaise: number | null;
   expiresAt: string;
   cartSnapshotHash: string;
   cart: CartSummaryDTO;
@@ -175,6 +185,16 @@ export interface OrderPreviewDTO {
   requiresHighValueApproval: boolean;
   highValueThresholdRupees: number;
   message: string;
+}
+
+export interface OrderApprovalDTO {
+  confirmationId: string;
+  status: ConfirmationStatus;
+  approvedAt: string | null;
+  approvedTotalPaise: number | null;
+  highValueApprovedAt: string | null;
+  highValueApprovedTotalPaise: number | null;
+  requiresHighValueApproval: boolean;
 }
 
 export interface OrderStatusEventDTO {

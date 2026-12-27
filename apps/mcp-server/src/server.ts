@@ -150,7 +150,7 @@ export function createTwiggyMcpServer(gateway: CommerceGateway, bearerToken: str
 
   server.tool(
     'place_order',
-    'Place an order atomically using a valid, unused confirmationId returned by preview_order. Requires highValueConfirmed: true when total exceeds INR 2,000.',
+    'Place an order atomically using a valid, unused confirmationId that has already received authenticated user approval. High-value orders also require separate renewed user approval through the authenticated Commerce API.',
     PlaceOrderInputShape,
     async (args) => {
       try {

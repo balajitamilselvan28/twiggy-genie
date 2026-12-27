@@ -2,7 +2,7 @@
 
 A full-stack food-ordering platform combining:
 
-1. **Twiggy Commerce API** (`apps/api`): Express + TypeScript + PostgreSQL (Prisma ORM) REST API with JWT authentication, strict dietary/allergen guardrails, deterministic ETA & pricing in integer paise, cryptographic two-step order confirmation, and timestamp-based order lifecycle tracking.
+1. **Twiggy Commerce API** (`apps/api`): Express + TypeScript + PostgreSQL (Prisma ORM) REST API with JWT authentication, strict dietary/allergen guardrails, deterministic ETA & pricing in integer paise, server-recorded explicit user approval (including separate renewed approval above ₹2,000), and timestamp-based order lifecycle tracking.
 2. **Twiggy MCP Server** (`apps/mcp-server` & mounted at `/mcp` on `apps/api`): Genuine remote **Streamable HTTP** MCP server built with the official `@modelcontextprotocol/sdk`, authenticated via `Authorization: Bearer <token>`, exposing all 8 typed tools.
 3. **Genie AI Web Application** (`apps/web`): Next.js 15 + React + Tailwind CSS frontend with SSE-streamed Genie chat, real MCP tool-call traces, live cart, explicit order confirmation preview (including renewed approval above ₹2,000), profile preferences, and order tracking.
 
@@ -37,7 +37,15 @@ Copy `.env.example` to `.env.local` at the repository root and fill in your valu
 
 - `DATABASE_URL`: PostgreSQL connection string (Neon / local Postgres / Render Postgres).
 - `JWT_SECRET`: Strong random secret (min 32 characters).
-- `OPENAI_API_KEY` *(optional)*: Enables OpenAI native tool calling for Genie. When unset, Genie runs a clearly labeled deterministic local planner that invokes the **exact same genuine MCP tools**.
+- `EVAL_TOKEN_EXPIRES_IN`: Bounded lifetime for ephemeral evaluation tokens issued by `POST /api/eval/token` (defaults to `2h`).
+- `GEMINI_API_KEY`: Required by the default `GENIE_PROVIDER=gemini` provider. The key is read from the environment and must never be committed or logged.
+- `GEMINI_MODEL`: Defaults to `gemini-3.6-flash`, verified as available and supporting function calling. Override only with a model available to your Google AI Studio key.
+- `MCP_SERVER_URL`: Authenticated Streamable HTTP MCP endpoint used by Gemini; defaults to the API's mounted `/mcp`.
+- `CORS_ORIGINS`: Comma-separated exact browser origins. Production requires explicit HTTPS origins; wildcards and origin paths are rejected.
+- `AUTH_RATE_LIMIT_WINDOW_MS`, `AUTH_RATE_LIMIT_MAX`, `EVAL_TOKEN_RATE_LIMIT_MAX`: Configure public authentication and evaluation-token limits.
+- `MCP_SESSION_TTL_MS`: Idle lifetime for stateful MCP sessions; defaults to 30 minutes.
+- Gemini retries only transient 503, rate-limit, and network failures (at most two retries with bounded exponential backoff and jitter). Quota exhaustion, invalid requests, and malformed function-call responses are not retried; sanitized diagnostics include the request stage and provider status/code.
+- `GENIE_PROVIDER=local-planner`: Explicitly selects the deterministic local planner for offline/test fallback. Gemini errors never switch providers.
 - `ENABLE_IN_MEMORY_FALLBACK=false`: Required for PostgreSQL-backed API verification and production.
 
 ### 3. Database Setup & Seed (PostgreSQL)
@@ -99,9 +107,28 @@ npm test
 # End-to-end smoke check against running API/MCP
 npm run verify:e2e
 
-# 40-intent evaluation runner (writes JSON & Markdown reports to evals/reports/)
+# 40-intent evaluation runner; defaults to requiring real Gemini responses
 npm run evals
 ```
+
+To run the Gemini evaluation without writing users, carts, or orders to Neon, start the API in a separate PowerShell terminal with the explicit in-memory store, then run the evaluation:
+
+```powershell
+# Terminal 1; GEMINI_API_KEY is read from the ignored .env.local file.
+$env:NODE_ENV = 'development'
+$env:DATABASE_URL = ''
+$env:ENABLE_IN_MEMORY_FALLBACK = 'true'
+$env:GENIE_PROVIDER = 'gemini'
+$env:MCP_SERVER_URL = 'http://127.0.0.1:4000/mcp'
+npm.cmd run dev:api
+
+# Terminal 2
+$env:EVAL_EXPECTED_MODE = 'gemini'
+$env:EVAL_MAX_INTENTS = '3' # Start with three intents; set to 40 after verifying provider availability.
+npm.cmd run evals
+```
+
+The runner checks `/health` before creating eval users and refuses PostgreSQL-backed or production APIs. It also verifies the provider on each turn, preserves partial reports when a request fails, records quota/rate-limit details without credentials, and writes each run to a unique `run-*` report without overwriting historical reports. The command exits nonzero for partial runs or failed intent checks. `EVAL_EXPECTED_MODE` defaults to Gemini; set it to `local-planner` only when intentionally evaluating that explicitly selected provider. After the three-intent run is valid, set `EVAL_MAX_INTENTS` to `40`.
 
 ## Documentation
 

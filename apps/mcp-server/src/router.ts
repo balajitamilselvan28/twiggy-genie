@@ -4,15 +4,15 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { createLogger } from '@twiggy/shared';
 import type { CommerceGateway } from './api-client.js';
+import { McpSessionRegistry } from './session-registry.js';
 import { createTwiggyMcpServer } from './server.js';
 
 const logger = createLogger('mcp-transport');
 
-interface SessionEntry {
-  transport: StreamableHTTPServerTransport;
-  userId: string;
-  token: string;
-  createdAt: number;
+export interface McpRouterOptions {
+  sessionTtlMs?: number;
+  cleanupIntervalMs?: number;
+  now?: () => number;
 }
 
 function extractBearerToken(req: Request): string | null {
@@ -28,9 +28,19 @@ function extractBearerToken(req: Request): string | null {
  * Enforces Authorization: Bearer <token> on every POST / GET / DELETE /mcp request,
  * binds each MCP session strictly to the authenticated userId to prevent session hijacking.
  */
-export function createMcpRouter(gateway: CommerceGateway): Router {
+export function createMcpRouter(gateway: CommerceGateway, options: McpRouterOptions = {}): Router {
   const router = Router();
-  const sessions = new Map<string, SessionEntry>();
+  const sessionTtlMs = options.sessionTtlMs ?? parseSessionTtl(process.env.MCP_SESSION_TTL_MS);
+  const now = options.now ?? Date.now;
+  const sessions = new McpSessionRegistry<StreamableHTTPServerTransport>(sessionTtlMs);
+  const cleanupIntervalMs =
+    options.cleanupIntervalMs ?? Math.min(sessionTtlMs, 60_000);
+  if (cleanupIntervalMs > 0) {
+    const cleanupTimer = setInterval(() => {
+      void sessions.cleanupExpired(now());
+    }, cleanupIntervalMs);
+    cleanupTimer.unref();
+  }
 
   const authenticate = async (req: Request, res: Response): Promise<{ token: string; userId: string } | null> => {
     const token = extractBearerToken(req);
@@ -69,8 +79,19 @@ export function createMcpRouter(gateway: CommerceGateway): Router {
     try {
       const sessionId = req.headers['mcp-session-id'] as string | undefined;
 
-      if (sessionId && sessions.has(sessionId)) {
-        const entry = sessions.get(sessionId)!;
+      if (sessionId) {
+        const entry = sessions.get(sessionId, now());
+        if (!entry) {
+          res.status(404).json({
+            jsonrpc: '2.0',
+            error: {
+              code: -32004,
+              message: 'Session not found or expired. Please initialize a new MCP session.',
+            },
+            id: null,
+          });
+          return;
+        }
         // Strict session-to-user ownership check
         if (entry.userId !== auth.userId) {
           res.status(403).json({
@@ -83,6 +104,7 @@ export function createMcpRouter(gateway: CommerceGateway): Router {
           });
           return;
         }
+        sessions.touch(sessionId, now());
         await entry.transport.handleRequest(req, res, req.body);
         return;
       }
@@ -91,11 +113,12 @@ export function createMcpRouter(gateway: CommerceGateway): Router {
         const transport = new StreamableHTTPServerTransport({
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (newSessionId) => {
+            const initializedAt = now();
             sessions.set(newSessionId, {
               transport,
               userId: auth.userId,
-              token: auth.token,
-              createdAt: Date.now(),
+              createdAt: initializedAt,
+              lastActivityAt: initializedAt,
             });
             logger.info('MCP session initialized', { sessionId: newSessionId, userId: auth.userId });
           },
@@ -114,26 +137,14 @@ export function createMcpRouter(gateway: CommerceGateway): Router {
         return;
       }
 
-      if (sessionId && !sessions.has(sessionId)) {
-        res.status(404).json({
-          jsonrpc: '2.0',
-          error: {
-            code: -32004,
-            message: 'Session not found. Please initialize a new MCP session.',
-          },
-          id: null,
-        });
-        return;
-      }
-
       // Stateless fallback for direct JSON-RPC calls without an initialize session header
       const statelessTransport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
       });
       const mcpServer = createTwiggyMcpServer(gateway, auth.token);
       res.on('close', () => {
-        statelessTransport.close().catch(() => {});
-        mcpServer.close().catch(() => {});
+        void closeMcpResource('transport', () => statelessTransport.close());
+        void closeMcpResource('server', () => mcpServer.close());
       });
       await mcpServer.connect(statelessTransport);
       await statelessTransport.handleRequest(req, res, req.body);
@@ -159,19 +170,19 @@ export function createMcpRouter(gateway: CommerceGateway): Router {
     if (!auth) return;
 
     const sessionId = req.headers['mcp-session-id'] as string | undefined;
-    if (!sessionId || !sessions.has(sessionId)) {
-      res.status(400).json({
+    const entry = sessionId ? sessions.get(sessionId, now()) : undefined;
+    if (!sessionId || !entry) {
+      res.status(404).json({
         jsonrpc: '2.0',
         error: {
-          code: -32000,
-          message: 'Bad Request: No valid mcp-session-id header provided.',
+          code: -32004,
+          message: 'Session not found or expired.',
         },
         id: null,
       });
       return;
     }
 
-    const entry = sessions.get(sessionId)!;
     if (entry.userId !== auth.userId) {
       res.status(403).json({
         jsonrpc: '2.0',
@@ -184,6 +195,7 @@ export function createMcpRouter(gateway: CommerceGateway): Router {
       return;
     }
 
+    sessions.touch(sessionId, now());
     await entry.transport.handleRequest(req, res);
   });
 
@@ -192,7 +204,8 @@ export function createMcpRouter(gateway: CommerceGateway): Router {
     if (!auth) return;
 
     const sessionId = req.headers['mcp-session-id'] as string | undefined;
-    if (!sessionId || !sessions.has(sessionId)) {
+    const entry = sessionId ? sessions.get(sessionId, now()) : undefined;
+    if (!sessionId || !entry) {
       res.status(404).json({
         jsonrpc: '2.0',
         error: {
@@ -204,7 +217,6 @@ export function createMcpRouter(gateway: CommerceGateway): Router {
       return;
     }
 
-    const entry = sessions.get(sessionId)!;
     if (entry.userId !== auth.userId) {
       res.status(403).json({
         jsonrpc: '2.0',
@@ -218,8 +230,28 @@ export function createMcpRouter(gateway: CommerceGateway): Router {
     }
 
     await entry.transport.handleRequest(req, res);
-    sessions.delete(sessionId);
+    await sessions.removeAndClose(sessionId);
   });
 
   return router;
+}
+
+async function closeMcpResource(resource: string, close: () => Promise<void>): Promise<void> {
+  try {
+    await close();
+  } catch (error) {
+    logger.error('Failed to close stateless MCP resource', {
+      resource,
+      errorType: error instanceof Error ? error.name : 'UnknownError',
+    });
+  }
+}
+
+function parseSessionTtl(value: string | undefined): number {
+  if (value === undefined || value.trim() === '') return 30 * 60 * 1000;
+  const ttl = Number(value);
+  if (!Number.isSafeInteger(ttl) || ttl <= 0) {
+    throw new Error('MCP_SESSION_TTL_MS must be a positive integer.');
+  }
+  return ttl;
 }

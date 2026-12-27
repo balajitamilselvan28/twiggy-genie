@@ -1,6 +1,7 @@
 import { prisma, type Prisma } from '@twiggy/database';
 import { AppError } from '../errors.js';
 import type {
+  ApproveConfirmationInput,
   CreateConfirmationInput,
   CreateUserInput,
   DataStore,
@@ -14,7 +15,7 @@ import type {
   StoredUser,
   UpdateProfileInput,
 } from './types.js';
-import type { DietType, DishVegType, OrderStatus } from '@twiggy/shared';
+import { ACTIVE_ORDER_SEQUENCE, type DietType, type DishVegType, type OrderStatus } from '@twiggy/shared';
 
 function mapUser(u: {
   id: string;
@@ -105,6 +106,10 @@ function mapConfirmation(c: {
   totalPaise: number;
   highValueApprovalRequired: boolean;
   status: StoredConfirmation['status'];
+  approvedAt: Date | null;
+  approvedTotalPaise: number | null;
+  highValueApprovedAt: Date | null;
+  highValueApprovedTotalPaise: number | null;
   expiresAt: Date;
   usedAt: Date | null;
   createdAt: Date;
@@ -354,9 +359,9 @@ export class PrismaDataStore implements DataStore {
         create: { cartId: c.id, dishId, quantity },
       });
 
-      // Invalidate any pending confirmations whenever cart changes
+      // Invalidate every unconsumed confirmation whenever the cart changes.
       await tx.orderConfirmation.updateMany({
-        where: { userId, status: 'PENDING' },
+        where: { userId, status: { in: ['PENDING', 'APPROVED', 'HIGH_VALUE_APPROVED'] } },
         data: { status: 'INVALIDATED' },
       });
 
@@ -390,7 +395,7 @@ export class PrismaDataStore implements DataStore {
       }
 
       await tx.orderConfirmation.updateMany({
-        where: { userId, status: 'PENDING' },
+        where: { userId, status: { in: ['PENDING', 'APPROVED', 'HIGH_VALUE_APPROVED'] } },
         data: { status: 'INVALIDATED' },
       });
 
@@ -408,7 +413,7 @@ export class PrismaDataStore implements DataStore {
       await tx.cartItem.deleteMany({ where: { cartId: c.id } });
       await tx.cart.update({ where: { id: c.id }, data: { restaurantId: null } });
       await tx.orderConfirmation.updateMany({
-        where: { userId, status: 'PENDING' },
+        where: { userId, status: { in: ['PENDING', 'APPROVED', 'HIGH_VALUE_APPROVED'] } },
         data: { status: 'INVALIDATED' },
       });
       return tx.cart.findUniqueOrThrow({ where: { id: c.id }, include: cartInclude });
@@ -419,7 +424,10 @@ export class PrismaDataStore implements DataStore {
   async createConfirmation(input: CreateConfirmationInput): Promise<StoredConfirmation> {
     const created = await prisma.$transaction(async (tx) => {
       await tx.orderConfirmation.updateMany({
-        where: { userId: input.userId, status: 'PENDING' },
+        where: {
+          userId: input.userId,
+          status: { in: ['PENDING', 'APPROVED', 'HIGH_VALUE_APPROVED'] },
+        },
         data: { status: 'INVALIDATED' },
       });
       return tx.orderConfirmation.create({
@@ -444,9 +452,111 @@ export class PrismaDataStore implements DataStore {
     return mapConfirmation(created);
   }
 
-  async invalidatePendingConfirmations(userId: string): Promise<number> {
+  async approveConfirmation(input: ApproveConfirmationInput): Promise<StoredConfirmation> {
+    const expired = await prisma.orderConfirmation.findUnique({
+      where: { id: input.confirmationId },
+      select: { userId: true, expiresAt: true, status: true },
+    });
+    if (
+      expired?.userId === input.userId &&
+      expired.expiresAt <= input.now &&
+      ['PENDING', 'APPROVED', 'HIGH_VALUE_APPROVED'].includes(expired.status)
+    ) {
+      await prisma.orderConfirmation.updateMany({
+        where: {
+          id: input.confirmationId,
+          userId: input.userId,
+          status: { in: ['PENDING', 'APPROVED', 'HIGH_VALUE_APPROVED'] },
+          expiresAt: { lte: input.now },
+        },
+        data: { status: 'EXPIRED' },
+      });
+      throw new AppError(409, 'CONFIRMATION_EXPIRED', 'Order confirmation has expired. Please preview again.');
+    }
+
+    return prisma.$transaction(async (tx) => {
+      const existing = await tx.orderConfirmation.findUnique({
+        where: { id: input.confirmationId },
+      });
+      if (!existing) {
+        throw new AppError(404, 'CONFIRMATION_NOT_FOUND', 'Order confirmation ID was not found.');
+      }
+      if (existing.userId !== input.userId) {
+        throw new AppError(403, 'CONFIRMATION_FORBIDDEN', 'Order confirmation does not belong to you.');
+      }
+      if (existing.status === 'INVALIDATED') {
+        throw new AppError(409, 'CONFIRMATION_INVALIDATED', 'Cart changed after preview. Please preview again.');
+      }
+      if (existing.status === 'CONSUMED') {
+        throw new AppError(409, 'CONFIRMATION_ALREADY_USED', 'Order confirmation has already been used.');
+      }
+      if (existing.status === 'EXPIRED' || existing.expiresAt <= input.now) {
+        throw new AppError(409, 'CONFIRMATION_EXPIRED', 'Order confirmation has expired. Please preview again.');
+      }
+
+      if (input.step === 'standard') {
+        if (existing.status !== 'PENDING') {
+          throw new AppError(409, 'CONFIRMATION_ALREADY_APPROVED', 'This confirmation has already been approved.');
+        }
+        const claim = await tx.orderConfirmation.updateMany({
+          where: {
+            id: existing.id,
+            userId: input.userId,
+            status: 'PENDING',
+            expiresAt: { gt: input.now },
+          },
+          data: {
+            status: 'APPROVED',
+            approvedAt: input.now,
+            approvedTotalPaise: existing.totalPaise,
+          },
+        });
+        if (claim.count !== 1) {
+          throw new AppError(409, 'CONFIRMATION_STATE_CHANGED', 'Confirmation changed. Please review it again.');
+        }
+      } else {
+        if (!existing.highValueApprovalRequired) {
+          throw new AppError(400, 'HIGH_VALUE_APPROVAL_NOT_REQUIRED', 'This order does not require renewed high-value approval.');
+        }
+        if (existing.status !== 'APPROVED') {
+          throw new AppError(409, 'CONFIRMATION_APPROVAL_REQUIRED', 'Approve the order preview before renewed approval.');
+        }
+        if (existing.approvedTotalPaise !== existing.totalPaise) {
+          throw new AppError(409, 'PRICE_CHANGED', 'The approved amount changed. Please preview the order again.');
+        }
+        const claim = await tx.orderConfirmation.updateMany({
+          where: {
+            id: existing.id,
+            userId: input.userId,
+            status: 'APPROVED',
+            approvedTotalPaise: existing.totalPaise,
+            highValueApprovedAt: null,
+            expiresAt: { gt: input.now },
+          },
+          data: {
+            status: 'HIGH_VALUE_APPROVED',
+            highValueApprovedAt: input.now,
+            highValueApprovedTotalPaise: existing.totalPaise,
+          },
+        });
+        if (claim.count !== 1) {
+          throw new AppError(409, 'CONFIRMATION_STATE_CHANGED', 'Confirmation changed. Please review it again.');
+        }
+      }
+
+      const approved = await tx.orderConfirmation.findUniqueOrThrow({
+        where: { id: existing.id },
+      });
+      return mapConfirmation(approved);
+    });
+  }
+
+  async invalidateActiveConfirmations(userId: string): Promise<number> {
     const res = await prisma.orderConfirmation.updateMany({
-      where: { userId, status: 'PENDING' },
+      where: {
+        userId,
+        status: { in: ['PENDING', 'APPROVED', 'HIGH_VALUE_APPROVED'] },
+      },
       data: { status: 'INVALIDATED' },
     });
     return res.count;
@@ -461,7 +571,6 @@ export class PrismaDataStore implements DataStore {
     confirmationId: string;
     userId: string;
     now: Date;
-    highValueConfirmed: boolean;
     validateAndBuild: (ctx: {
       confirmation: StoredConfirmation;
       user: StoredUser;
@@ -486,6 +595,31 @@ export class PrismaDataStore implements DataStore {
       }>;
     }>;
   }): Promise<StoredOrder> {
+    const expired = await prisma.orderConfirmation.findUnique({
+      where: { id: params.confirmationId },
+      select: { userId: true, expiresAt: true, status: true },
+    });
+    if (
+      expired?.userId === params.userId &&
+      expired.expiresAt <= params.now &&
+      ['PENDING', 'APPROVED', 'HIGH_VALUE_APPROVED'].includes(expired.status)
+    ) {
+      await prisma.orderConfirmation.updateMany({
+        where: {
+          id: params.confirmationId,
+          userId: params.userId,
+          status: { in: ['PENDING', 'APPROVED', 'HIGH_VALUE_APPROVED'] },
+          expiresAt: { lte: params.now },
+        },
+        data: { status: 'EXPIRED' },
+      });
+      throw new AppError(
+        409,
+        'CONFIRMATION_EXPIRED',
+        'Order confirmation has expired. Please run preview_order again.',
+      );
+    }
+
     return prisma.$transaction(
       async (tx) => {
         // Atomic conditional update prevents replay, cross-user use, and concurrent double-spend
@@ -493,7 +627,10 @@ export class PrismaDataStore implements DataStore {
           where: {
             id: params.confirmationId,
             userId: params.userId,
-            status: 'PENDING',
+            OR: [
+              { status: 'APPROVED', highValueApprovalRequired: false },
+              { status: 'HIGH_VALUE_APPROVED', highValueApprovalRequired: true },
+            ],
             expiresAt: { gt: params.now },
           },
           data: { status: 'CONSUMED', usedAt: params.now },
@@ -519,15 +656,28 @@ export class PrismaDataStore implements DataStore {
               'Cart changed after preview. Please run preview_order again.',
             );
           }
-          if (existing.expiresAt <= params.now || existing.status === 'EXPIRED') {
-            await tx.orderConfirmation.update({
-              where: { id: existing.id },
-              data: { status: 'EXPIRED' },
-            });
+          if (
+            existing.expiresAt <= params.now ||
+            existing.status === 'EXPIRED'
+          ) {
             throw new AppError(
               409,
               'CONFIRMATION_EXPIRED',
               'Order confirmation has expired. Please run preview_order again.',
+            );
+          }
+          if (existing.status === 'PENDING') {
+            throw new AppError(
+              409,
+              'CONFIRMATION_APPROVAL_REQUIRED',
+              'Explicit user approval is required before placing this order.',
+            );
+          }
+          if (existing.status === 'APPROVED' && existing.highValueApprovalRequired) {
+            throw new AppError(
+              422,
+              'HIGH_VALUE_APPROVAL_REQUIRED',
+              'Separate renewed user approval is required for this high-value order.',
             );
           }
           throw new AppError(409, 'CONFIRMATION_UNAVAILABLE', 'Order confirmation cannot be consumed.');
@@ -626,19 +776,34 @@ export class PrismaDataStore implements DataStore {
   ): Promise<StoredOrder> {
     const updated = await prisma.$transaction(async (tx) => {
       if (events.length > 0) {
-        const latest = events[events.length - 1];
-        await tx.orderStatusHistory.createMany({
-          data: events.map((e) => ({
-            orderId,
-            status: e.status,
-            note: e.note,
-            occurredAt: e.occurredAt,
-          })),
-        });
-        await tx.order.update({
-          where: { id: orderId },
+        const current = await tx.order.findUnique({ where: { id: orderId } });
+        if (!current) throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found.');
+        const currentIndex = ACTIVE_ORDER_SEQUENCE.indexOf(current.status);
+        if (currentIndex < 0) {
+          return tx.order.findUniqueOrThrow({ where: { id: orderId }, include: orderInclude });
+        }
+        const remainingEvents = events.filter(
+          (event) => ACTIVE_ORDER_SEQUENCE.indexOf(event.status) > currentIndex,
+        );
+        if (remainingEvents.length === 0) {
+          return tx.order.findUniqueOrThrow({ where: { id: orderId }, include: orderInclude });
+        }
+
+        const latest = remainingEvents[remainingEvents.length - 1];
+        const claim = await tx.order.updateMany({
+          where: { id: orderId, status: current.status },
           data: { status: latest.status },
         });
+        if (claim.count === 1) {
+          await tx.orderStatusHistory.createMany({
+            data: remainingEvents.map((event) => ({
+              orderId,
+              status: event.status,
+              note: event.note,
+              occurredAt: event.occurredAt,
+            })),
+          });
+        }
       }
       return tx.order.findUniqueOrThrow({ where: { id: orderId }, include: orderInclude });
     });
@@ -652,18 +817,27 @@ export class PrismaDataStore implements DataStore {
     cancelledAt: Date,
   ): Promise<StoredOrder> {
     const updated = await prisma.$transaction(async (tx) => {
-      const existing = await tx.order.findFirst({ where: { id: orderId, userId } });
-      if (!existing) {
-        throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found.');
-      }
-      await tx.order.update({
-        where: { id: orderId },
+      const claim = await tx.order.updateMany({
+        where: { id: orderId, userId, status: { in: ['PLACED', 'ACCEPTED'] } },
         data: {
           status: 'CANCELLED',
           cancelReason: reason,
           cancelledAt,
+          updatedAt: cancelledAt,
         },
       });
+      if (claim.count !== 1) {
+        const existing = await tx.order.findFirst({ where: { id: orderId, userId } });
+        if (!existing) throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found.');
+        if (existing.status === 'CANCELLED') {
+          throw new AppError(409, 'ORDER_ALREADY_CANCELLED', 'This order has already been cancelled.');
+        }
+        throw new AppError(
+          409,
+          'ORDER_NOT_CANCELLABLE',
+          `Order cannot be cancelled while in "${existing.status}" status. Only PLACED or ACCEPTED orders can be cancelled.`,
+        );
+      }
       await tx.orderStatusHistory.create({
         data: {
           orderId,

@@ -31,6 +31,8 @@ enum OrderStatus {
 
 enum ConfirmationStatus {
   PENDING
+  APPROVED
+  HIGH_VALUE_APPROVED
   CONSUMED
   EXPIRED
   INVALIDATED
@@ -178,6 +180,10 @@ model OrderConfirmation {
   totalPaise                Int                @map("total_paise")
   highValueApprovalRequired Boolean            @default(false) @map("high_value_approval_required")
   status                    ConfirmationStatus @default(PENDING)
+  approvedAt                DateTime?          @map("approved_at")
+  approvedTotalPaise        Int?               @map("approved_total_paise")
+  highValueApprovedAt       DateTime?          @map("high_value_approved_at")
+  highValueApprovedTotalPaise Int?             @map("high_value_approved_total_paise")
   expiresAt                 DateTime           @map("expires_at")
   usedAt                    DateTime?          @map("used_at")
   createdAt                 DateTime           @default(now()) @map("created_at")

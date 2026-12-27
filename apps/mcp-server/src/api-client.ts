@@ -18,7 +18,7 @@ export interface CommerceGateway {
   addToCart(token: string, params: { dishId: string; quantity: number; replaceCart?: boolean }): Promise<Record<string, unknown>>;
   viewCart(token: string): Promise<Record<string, unknown>>;
   previewOrder(token: string, params: { deliveryAddress?: string }): Promise<Record<string, unknown>>;
-  placeOrder(token: string, params: { confirmationId: string; highValueConfirmed?: boolean }): Promise<Record<string, unknown>>;
+  placeOrder(token: string, params: { confirmationId: string }): Promise<Record<string, unknown>>;
   trackOrder(token: string, orderId: string): Promise<Record<string, unknown>>;
   cancelOrder(token: string, orderId: string, reason?: string): Promise<Record<string, unknown>>;
   verifyToken(token: string): Promise<{ userId: string; email: string }>;
@@ -118,7 +118,7 @@ export class HttpCommerceGateway implements CommerceGateway {
     return this.request(token, 'POST', '/api/orders/preview', params);
   }
 
-  async placeOrder(token: string, params: { confirmationId: string; highValueConfirmed?: boolean }) {
+  async placeOrder(token: string, params: { confirmationId: string }) {
     return this.request(token, 'POST', '/api/orders', params);
   }
 

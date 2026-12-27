@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
 import { loadDataset } from '@twiggy/database';
-import { createLogger, type DishVegType, type OrderStatus } from '@twiggy/shared';
+import { ACTIVE_ORDER_SEQUENCE, createLogger, isCancellable, type DishVegType, type OrderStatus } from '@twiggy/shared';
 import { AppError } from '../errors.js';
 import type {
   CreateConfirmationInput,
+  ApproveConfirmationInput,
   CreateUserInput,
   DataStore,
   RestaurantFilter,
@@ -274,7 +275,7 @@ export class InMemoryDataStore implements DataStore {
       raw.items.set(dishId, { id: id('cit'), dishId, quantity });
     }
     raw.updatedAt = new Date();
-    await this.invalidatePendingConfirmations(userId);
+    await this.invalidateActiveConfirmations(userId);
     return this.hydrateCart(userId);
   }
 
@@ -294,7 +295,7 @@ export class InMemoryDataStore implements DataStore {
       raw.restaurantId = null;
     }
     raw.updatedAt = new Date();
-    await this.invalidatePendingConfirmations(userId);
+    await this.invalidateActiveConfirmations(userId);
     return this.hydrateCart(userId);
   }
 
@@ -304,16 +305,20 @@ export class InMemoryDataStore implements DataStore {
     raw.items.clear();
     raw.restaurantId = null;
     raw.updatedAt = new Date();
-    await this.invalidatePendingConfirmations(userId);
+    await this.invalidateActiveConfirmations(userId);
     return this.hydrateCart(userId);
   }
 
   async createConfirmation(input: CreateConfirmationInput): Promise<StoredConfirmation> {
-    await this.invalidatePendingConfirmations(input.userId);
+    await this.invalidateActiveConfirmations(input.userId);
     const conf: StoredConfirmation = {
       ...input,
       cartSnapshotJson: structuredClone(input.cartSnapshotJson),
       status: 'PENDING',
+      approvedAt: null,
+      approvedTotalPaise: null,
+      highValueApprovedAt: null,
+      highValueApprovedTotalPaise: null,
       usedAt: null,
       createdAt: new Date(),
     };
@@ -321,10 +326,56 @@ export class InMemoryDataStore implements DataStore {
     return structuredClone(conf);
   }
 
-  async invalidatePendingConfirmations(userId: string): Promise<number> {
+  async approveConfirmation(input: ApproveConfirmationInput): Promise<StoredConfirmation> {
+    const confirmation = this.confirmations.get(input.confirmationId);
+    if (!confirmation) {
+      throw new AppError(404, 'CONFIRMATION_NOT_FOUND', 'Order confirmation ID was not found.');
+    }
+    if (confirmation.userId !== input.userId) {
+      throw new AppError(403, 'CONFIRMATION_FORBIDDEN', 'Order confirmation does not belong to you.');
+    }
+    if (confirmation.status === 'INVALIDATED') {
+      throw new AppError(409, 'CONFIRMATION_INVALIDATED', 'Cart changed after preview. Please preview again.');
+    }
+    if (confirmation.status === 'CONSUMED') {
+      throw new AppError(409, 'CONFIRMATION_ALREADY_USED', 'Order confirmation has already been used.');
+    }
+    if (confirmation.status === 'EXPIRED' || confirmation.expiresAt <= input.now) {
+      confirmation.status = 'EXPIRED';
+      throw new AppError(409, 'CONFIRMATION_EXPIRED', 'Order confirmation has expired. Please preview again.');
+    }
+
+    if (input.step === 'standard') {
+      if (confirmation.status !== 'PENDING') {
+        throw new AppError(409, 'CONFIRMATION_ALREADY_APPROVED', 'This confirmation has already been approved.');
+      }
+      confirmation.status = 'APPROVED';
+      confirmation.approvedAt = input.now;
+      confirmation.approvedTotalPaise = confirmation.totalPaise;
+    } else {
+      if (!confirmation.highValueApprovalRequired) {
+        throw new AppError(400, 'HIGH_VALUE_APPROVAL_NOT_REQUIRED', 'This order does not require renewed high-value approval.');
+      }
+      if (confirmation.status !== 'APPROVED') {
+        throw new AppError(409, 'CONFIRMATION_APPROVAL_REQUIRED', 'Approve the order preview before renewed approval.');
+      }
+      if (confirmation.approvedTotalPaise !== confirmation.totalPaise) {
+        throw new AppError(409, 'PRICE_CHANGED', 'The approved amount changed. Please preview the order again.');
+      }
+      confirmation.status = 'HIGH_VALUE_APPROVED';
+      confirmation.highValueApprovedAt = input.now;
+      confirmation.highValueApprovedTotalPaise = confirmation.totalPaise;
+    }
+    return structuredClone(confirmation);
+  }
+
+  async invalidateActiveConfirmations(userId: string): Promise<number> {
     let count = 0;
     for (const c of this.confirmations.values()) {
-      if (c.userId === userId && c.status === 'PENDING') {
+      if (
+        c.userId === userId &&
+        ['PENDING', 'APPROVED', 'HIGH_VALUE_APPROVED'].includes(c.status)
+      ) {
         c.status = 'INVALIDATED';
         count++;
       }
@@ -341,7 +392,6 @@ export class InMemoryDataStore implements DataStore {
     confirmationId: string;
     userId: string;
     now: Date;
-    highValueConfirmed: boolean;
     validateAndBuild: (ctx: {
       confirmation: StoredConfirmation;
       user: StoredUser;
@@ -391,6 +441,23 @@ export class InMemoryDataStore implements DataStore {
         'CONFIRMATION_EXPIRED',
         'Order confirmation has expired. Please run preview_order again.',
       );
+    }
+    if (existing.status === 'PENDING') {
+      throw new AppError(
+        409,
+        'CONFIRMATION_APPROVAL_REQUIRED',
+        'Explicit user approval is required before placing this order.',
+      );
+    }
+    if (existing.status === 'APPROVED' && existing.highValueApprovalRequired) {
+      throw new AppError(
+        422,
+        'HIGH_VALUE_APPROVAL_REQUIRED',
+        'Separate renewed user approval is required for this high-value order.',
+      );
+    }
+    if (existing.status !== 'APPROVED' && existing.status !== 'HIGH_VALUE_APPROVED') {
+      throw new AppError(409, 'CONFIRMATION_UNAVAILABLE', 'Order confirmation cannot be consumed.');
     }
 
     // Reserve synchronously BEFORE await to eliminate concurrent double-spend races
@@ -481,7 +548,12 @@ export class InMemoryDataStore implements DataStore {
     const o = this.orders.get(orderId);
     if (!o) throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found.');
     if (events.length > 0) {
-      for (const e of events) {
+      const currentIndex = ACTIVE_ORDER_SEQUENCE.indexOf(o.status);
+      if (currentIndex < 0) return structuredClone(o);
+      const remainingEvents = events.filter(
+        (event) => ACTIVE_ORDER_SEQUENCE.indexOf(event.status) > currentIndex,
+      );
+      for (const e of remainingEvents) {
         o.statusHistory.push({
           id: id('osh'),
           orderId,
@@ -490,8 +562,10 @@ export class InMemoryDataStore implements DataStore {
           occurredAt: e.occurredAt,
         });
       }
-      o.status = events[events.length - 1].status;
-      o.updatedAt = new Date();
+      if (remainingEvents.length > 0) {
+        o.status = remainingEvents[remainingEvents.length - 1].status;
+        o.updatedAt = new Date();
+      }
     }
     return structuredClone(o);
   }
@@ -505,6 +579,16 @@ export class InMemoryDataStore implements DataStore {
     const o = this.orders.get(orderId);
     if (!o || o.userId !== userId) {
       throw new AppError(404, 'ORDER_NOT_FOUND', 'Order not found.');
+    }
+    if (o.status === 'CANCELLED') {
+      throw new AppError(409, 'ORDER_ALREADY_CANCELLED', 'This order has already been cancelled.');
+    }
+    if (!isCancellable(o.status)) {
+      throw new AppError(
+        409,
+        'ORDER_NOT_CANCELLABLE',
+        `Order cannot be cancelled while in "${o.status}" status. Only PLACED or ACCEPTED orders can be cancelled.`,
+      );
     }
     o.status = 'CANCELLED';
     o.cancelReason = reason;

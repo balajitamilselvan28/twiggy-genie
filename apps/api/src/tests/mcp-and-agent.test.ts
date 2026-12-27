@@ -1,22 +1,23 @@
 import { describe, it, expect } from 'vitest';
 import request from 'supertest';
 import { MCP_TOOL_NAMES } from '@twiggy/mcp-server';
+import type { McpRouterOptions } from '@twiggy/mcp-server';
 import { createApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { InMemoryDataStore } from '../store/memory-store.js';
 
-function createMcpTestApp() {
+function createMcpTestApp(mcpOptions?: McpRouterOptions) {
   const config = {
     ...loadConfig(),
     nodeEnv: 'test',
     jwtSecret: 'mcp-test-jwt-secret-key-at-least-32-bytes',
-    openaiApiKey: undefined,
+    genieProvider: 'local-planner',
     enableInMemoryFallback: true,
     confirmationTtlSeconds: 600,
     orderStageSeconds: 1,
   };
   const store = new InMemoryDataStore();
-  return createApp(config, store);
+  return createApp(config, store, mcpOptions);
 }
 
 describe('Streamable HTTP MCP server & multi-turn Genie agent', () => {
@@ -27,6 +28,58 @@ describe('Streamable HTTP MCP server & multi-turn Genie agent', () => {
       .set('Accept', 'application/json, text/event-stream')
       .send({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
     expect(res.status).toBe(401);
+  });
+
+  it('rejects cross-user and expired MCP sessions', async () => {
+    let now = 1_000;
+    const { app } = createMcpTestApp({
+      sessionTtlMs: 100,
+      cleanupIntervalMs: 0,
+      now: () => now,
+    });
+    const { body: { token: ownerToken } } = await request(app)
+      .post('/api/eval/token')
+      .send({ diet: 'veg', allergens: [], city: 'Bengaluru', budget: 500 })
+      .expect(201);
+    const { body: { token: otherToken } } = await request(app)
+      .post('/api/eval/token')
+      .send({ diet: 'veg', allergens: [], city: 'Bengaluru', budget: 500 })
+      .expect(201);
+    const headers = {
+      Authorization: `Bearer ${ownerToken}`,
+      Accept: 'application/json, text/event-stream',
+      'Content-Type': 'application/json',
+    };
+    const initialized = await request(app)
+      .post('/mcp')
+      .set(headers)
+      .send({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'session-expiry-test', version: '1.0.0' },
+        },
+      })
+      .expect(200);
+    const sessionId = initialized.headers['mcp-session-id'];
+    const sessionHeaders = { ...headers, 'mcp-session-id': sessionId };
+
+    await request(app)
+      .post('/mcp')
+      .set({ ...sessionHeaders, Authorization: `Bearer ${otherToken}` })
+      .send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })
+      .expect(403);
+
+    now += 100;
+    const expired = await request(app)
+      .post('/mcp')
+      .set(sessionHeaders)
+      .send({ jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} })
+      .expect(404);
+    expect(expired.body.error.message).toMatch(/expired/);
   });
 
   it('discovers all 8 tools and runs end-to-end ordering over Streamable HTTP /mcp', async () => {
@@ -106,6 +159,12 @@ describe('Streamable HTTP MCP server & multi-turn Genie agent', () => {
     const confirmationId = prev.result.structuredContent.preview.confirmationId;
     expect(confirmationId).toMatch(/^cnf_/);
 
+    await request(app)
+      .post(`/api/orders/confirmations/${confirmationId}/approve`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ step: 'standard' })
+      .expect(200);
+
     const placed = await callTool(8, 'place_order', { confirmationId });
     const orderId = placed.result.structuredContent.order.id;
     expect(placed.result.structuredContent.order.status).toBe('PLACED');
@@ -156,7 +215,14 @@ describe('Streamable HTTP MCP server & multi-turn Genie agent', () => {
     expect(bump.body.cart.itemCount).toBe(2);
     expect(bump.body.preview.confirmationId).not.toBe(ord.body.preview.confirmationId);
 
-    // Turn 4: Confirm places the order
+    // The authenticated UI approval is recorded separately from model tool calls.
+    await request(app)
+      .post(`/api/orders/confirmations/${bump.body.preview.confirmationId}/approve`)
+      .set('Authorization', `Bearer ${token}`)
+      .send({ step: 'standard' })
+      .expect(200);
+
+    // Turn 4: the planner can place only after the separate user approval.
     const confirmed = await request(app)
       .post('/api/genie/chat?stream=false')
       .set('Authorization', `Bearer ${token}`)

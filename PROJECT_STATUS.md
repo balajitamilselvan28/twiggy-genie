@@ -1,6 +1,6 @@
 # Project Status — Twiggy Genie
 
-**Last Updated:** 2026-12-26
+**Last Updated:** 2026-12-27
 
 ## Implemented Features
 
@@ -16,13 +16,13 @@
   - Prisma Client generated (`v6.19.3`).
 - **Authentication & Evaluation Token (`apps/api`):**
   - Signup, login (`bcryptjs`), JWT verification, user profile CRUD (`address`, `city`, `lat`, `lng`, `diet`, `allergens`, `defaultBudgetPaise`).
-  - Exact required `POST /api/eval/token` creating a fresh isolated user/profile per call and returning `{ "token": "..." }`.
+  - Exact required `POST /api/eval/token` creating a fresh isolated user/profile per call (`isEvalUser: true`) and returning `{ "token": "..." }` with a bounded `EVAL_TOKEN_EXPIRES_IN` TTL (default `2h`), control-character input rejection, per-IP rate limiting, and structured audit logging.
   - Never trusts client-provided `userId`.
 - **Twiggy Commerce API (`apps/api`):**
   - Restaurant search, details, menu retrieval with diet, cuisine, price, rating, city, ETA, and open-only filters.
   - Deterministic Haversine ETA model (`ETA = prep_minutes + travel_time`) and integer-paise pricing (`subtotal + deliveryFee + 5% GST`).
   - User-specific cart (add, update quantity, remove, clear) with closed-restaurant, availability, diet, allergen, and unknown-metadata enforcement.
-  - Cryptographic two-step order confirmation (`preview_order` → `place_order`): SHA-256 snapshot hash, `timingSafeEqual`, atomic single-use claim, replay/cross-user/expiry/price-change/concurrency protection, cart-change invalidation, renewed explicit approval above ₹2,000.
+  - Server-enforced human order approval: `preview_order` binds the authenticated user, exact SHA-256 cart snapshot, final paise amount, and expiry; a separate authenticated API action records standard approval, with distinct renewed approval above ₹2,000. Placement atomically consumes approval and rechecks cart, amount, expiry, prices, guardrails, ownership, replay, and concurrency. Gemini/MCP tool arguments cannot approve.
   - Deterministic timestamp-based order lifecycle (`PLACED` → `ACCEPTED` → `PREPARING` → `OUT_FOR_DELIVERY` → `DELIVERED`) + eligible cancellation (`PLACED` / `ACCEPTED`).
 - **Genuine Streamable HTTP MCP Server (`apps/mcp-server` & mounted at `/mcp` on `apps/api`):**
   - Built with official `@modelcontextprotocol/sdk` (`McpServer` + `StreamableHTTPServerTransport`).
@@ -32,26 +32,38 @@
   - MCP Inspector config provided at [`evals/mcp-inspector.json`](evals/mcp-inspector.json).
 - **Genie AI Agent & SSE Streaming (`apps/api/src/services/genie`):**
   - Explicit conversation state machine (`IDLE`, `CLARIFYING`, `DISCOVERING`, `RECOMMENDING`, `CART_BUILDING`, `AWAITING_CONFIRMATION`, `AWAITING_HIGH_VALUE_APPROVAL`, `ORDER_PLACED`, `REFUSED`).
-  - Native OpenAI tool calling (`openai` SDK, configurable `OPENAI_MODEL`) wrapped with `<untrusted_data>` delimiters.
-  - Clearly labeled deterministic local planner fallback when `OPENAI_API_KEY` is absent — invokes the **exact same genuine MCP SDK tools**.
+  - Native Gemini function calling via the official `@google/genai` SDK and stable `gemini-3.6-flash` model, with all eight calls routed through the authenticated Streamable HTTP MCP client.
+  - Gemini is the default provider and requires `GEMINI_API_KEY`; provider failures are returned clearly and never trigger local-planner fallback.
+  - Deterministic local planner remains available only when explicitly selected with `GENIE_PROVIDER=local-planner`; it invokes the **exact same genuine MCP SDK tools**.
   - True SSE streaming events: `state`, `token`, `tool_started`, `tool_completed`, `tool_error`, `cart_updated`, `preview_created`, `order_updated`, `recommendations`, `done`, `error`.
 - **Next.js Genie Frontend (`apps/web`):**
-  - Responsive desktop/mobile UI with streaming chat, quick prompts, live state pill, restaurant & menu browser, live cart panel, two-step confirmation preview card (with high-value > ₹2,000 checkbox), real MCP tool-call trace inspector, auth pages (with instant demo profile button), profile editor, and auto-refreshing order tracking/history.
+  - Responsive desktop/mobile UI with streaming chat, quick prompts, live state pill, restaurant & menu browser, live cart panel, explicit approval preview showing restaurant/items/final total, separate renewed high-value approval action, real MCP tool-call trace inspector, auth pages (with instant demo profile button), profile editor, and auto-refreshing order tracking/history.
 - **Deployment & Docs:**
   - `render.yaml`, `vercel.json`, `.env.example`, `README.md`, `ARCHITECTURE.md`, `SECURITY.md`, `MCP_TOOLS.md`, `docs/DEPLOYMENT.md`.
+- **Local Production-Security Hardening:**
+  - API and standalone MCP enforce exact `CORS_ORIGINS`; production requires explicit HTTPS origins and rejects wildcard configuration. Origin-less non-browser clients are allowed without CORS permission.
+  - Configurable public rate limits cover signup/login and evaluation-token creation; authenticated commerce routes are not included. Production trusts one proxy hop for Render client-IP resolution.
+  - Stateful MCP sessions are user-bound, idle-expiring, periodically cleaned up, and closed on disconnect/expiry. Expired IDs return `404`; cross-user access returns `403`.
+  - Order cancellation uses a conditional state transition for only `PLACED`/`ACCEPTED` orders, with status-history insertion in the same PostgreSQL transaction; concurrent cancellation is single-winner.
+  - The Genie workspace is keyed by account identity, resets account-dependent UI state on logout/account change, aborts active chat streams, and ignores stale auth completions.
+  - Evaluation now requires an in-memory, non-production API, checks the expected provider, preserves partial outcomes and sanitized quota details, and writes unique run reports without replacing historical reports. Local planner evaluation requires explicit selection.
 
 ## Verified Features (Actually Executed & Passed)
 
 | Check | Result |
 |---|---|
 | `prisma generate` | **Passed** (`@prisma/client` v6.19.3 generated cleanly) |
-| `npm run build` | **Passed** for shared, database, MCP server, API, and Next.js web packages |
-| `npm test` | **21/21 passed**: dataset integrity, seed-batch retry, prompt-injection stripping, integer paise, dietary/allergen guardrails, ETA, auth, eval-token freshness, user isolation, confirmation invalidation/replay/cross-user/expiry/price-change/concurrency, high-value approval, all 8 MCP tools, and multi-turn Genie |
-| Neon Prisma connection and API health | **Passed**; API runtime reported `mode: postgresql`, `ENABLE_IN_MEMORY_FALLBACK=false` |
-| Neon database verification | **120/120 restaurants**, **3,000/3,000 dishes**, exact source ID sets and fields, 120 distinct dish restaurant IDs, **0 orphaned dishes**, **0 restaurants without dishes**, **0 duplicate IDs** |
-| `npm run db:seed` repair | **Passed**; inserted the missing 1,300 dishes, inserted/replaced no existing restaurants or dishes, and verified final counts |
-| Live `scripts/verify-e2e.ts` against Neon-backed API `/mcp` | **Passed**; eval token bearer authentication and fresh-user isolation, all 8 MCP tools called, order placed, replay blocked, order tracked and cancelled |
-| Evaluation runner | **Not rerun in this session**; the existing report records 39/40 local-planner intents. See [`evals/reports/latest-report.json`](evals/reports/latest-report.json) and [`evals/reports/latest-report.md`](evals/reports/latest-report.md). |
+| `npm run build` | **Passed** for `@twiggy/shared`, `@twiggy/database`, `@twiggy/mcp-server`, `@twiggy/api`, and `@twiggy/web` (all 6 Next.js routes) |
+| `npm test` (host execution) | **50/50 passed** across 9 test files (`vitest@5.1.2`, `zod@4.6.7`, `jsdom@29.1.1`); includes order approval/cancellation, all 8 MCP tools, sessions/CORS/rate limits, `/api/eval/token` hardening, account reset, Gemini mocked retry cases, and evaluation safeguards |
+| Workspace TypeScript checks | **Passed** (`npm run typecheck` across all 5 workspaces) |
+| `git diff --check` | **Passed**; Git emitted only existing LF-to-CRLF working-copy notices |
+| Local E2E smoke test (`scripts/verify-e2e.ts`) | **Passed** against an isolated in-memory API (`:4011`) with explicitly selected `local-planner`; verified fresh-user isolation, all 8 MCP tools, authenticated approval, placement, replay rejection, tracking, and cancellation |
+| Neon data & migration status (read-only) | **Connected to PostgreSQL (`neondb`)**; `prisma migrate status` reported 2 migrations (`0_init`, `20261226170000_secure_human_order_approval`) and **Database schema is up to date!**; verified **120 restaurants**, **3,000 dishes**, **0 orphan dishes**. No seed or schema writes were run. |
+| Production store selection | `createDataStore` uses Prisma unless `ENABLE_IN_MEMORY_FALLBACK=true`; Render config sets it to `false`. No Render service was deployed or queried. |
+| Prior `npm run db:seed` repair | **Passed previously**; inserted the missing 1,300 dishes, inserted/replaced no existing restaurants or dishes, and verified final counts; not rerun |
+| Previous `scripts/verify-e2e.ts` against Neon-backed API `/mcp` | **Previously passed**; not repeated during this hardening task because Neon access was prohibited |
+| Gemini live evaluation | **Not run during this hardening task**. Previous attempts were blocked by provider quota/network errors; this task made no live Gemini calls |
+| Existing evaluation report | Historical local-planner run: 39/40 intents. See [`evals/reports/latest-report.json`](evals/reports/latest-report.json) and [`evals/reports/latest-report.md`](evals/reports/latest-report.md). The current runner defaults to Gemini and verifies the reported provider |
 
 ### Repair Investigation
 
@@ -61,9 +73,13 @@
 
 ## Not Tested / Remaining
 
-- **Live OpenAI tool-calling:** The API started in `deterministic-local-planner` mode; no live OpenAI request was made.
-- **Schema push/migrations:** Not run; the existing Neon schema was already queryable and no schema change was needed.
-- **Render / Vercel deployment:** Configuration is present (`render.yaml`, `vercel.json`), but external deployment was not performed.
+- **Gemini chat and evaluation:** Previous direct generation/function-call probes passed, but full API turns encountered provider quota/network errors. No live calls were made during this Prompt 2. The evaluation runner now supports a safe 3-intent-first workflow and retains partial results; the real 3-intent and 40-intent Gemini evaluations still need to be run when quota is available.
+- **Database changes during approval work:** No seed or catalog-data writes were made. After explicit authorization, the existing live schema was baselined through Prisma metadata only (baseline SQL was not executed), followed by the reviewed order-approval migration. Post-migration checks confirmed the restaurant/dish counts, source fields, and relationships are unchanged.
+- **Render / Vercel deployment:** **Not deployed.** `render.yaml` configures one API service (`twiggy-genie-api`) on `main` with mounted `/mcp`, one instance, and repo root. Local changes (security hardening, Gemini provider, Prisma migrations, and dependency upgrades) are currently uncommitted ahead of `origin/main` (`44bc4e6`), and no Render CLI or API token is present in this environment to query or trigger Render directly.
+- **Horizontal scaling:** Rate-limit counters and MCP sessions are process-local. Shared storage or sticky routing is needed before scaling the relevant services across multiple instances.
+- **Dependency audit:** Reduced from **15 findings (3 critical, 8 high, 4 moderate)** to **6 findings (0 critical, 5 high, 1 moderate)** via targeted upgrades (`vitest@^5.1.2`, `jsdom@^29.1.1`, `zod@^4.6.7`). Remaining 6 findings are in `prisma` CLI (`6.19.3` via `@prisma/config` -> `deepmerge-ts`, `effect`; build/CLI-only; upgrading requires Prisma 6 -> 8 major migration) and `next` (`15.5.31` via bundled `postcss`; build-time CSS processing; upgrading requires Next 15 -> 16 major migration). Runtime `@prisma/client` has 0 advisories.
+- **Test runner environment note (Issue 3 root cause):** Running `vitest` inside the Windows terminal sandbox fails 24 loopback HTTP tests with `connect EACCES 127.0.0.1:<port>` because the sandbox blocks local socket `connect()` calls. Running in standard host mode passes all **50/50** tests cleanly.
+- **Evaluation-token endpoint:** `POST /api/eval/token` remains intentionally public to preserve external evaluation compatibility, hardened with control-character validation, `isEvalUser: true` isolation, bounded `EVAL_TOKEN_EXPIRES_IN` (`2h`), per-IP rate limiting (`EVAL_TOKEN_RATE_LIMIT_MAX=60`), and structured audit logging.
 - **GitHub:** The project is pushed to [`balajitamilselvan28/twiggy-genie`](https://github.com/balajitamilselvan28/twiggy-genie), branch `main`.
 
 ## Known Issues / Observations
@@ -98,8 +114,9 @@ npm run start:mcp
 # 6. Run Next.js frontend on :3000
 npm run start:web
 
-# 7. Run tests, E2E smoke check, and 40-intent evals
+# 7. Run tests and build
 npm test
-npm run verify:e2e
-npm run evals
+npm run build
 ```
+
+For the 40-intent live Gemini evaluation, follow the in-memory PowerShell setup in [`README.md`](README.md); do not point the eval runner at Neon or production.

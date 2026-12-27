@@ -1,10 +1,11 @@
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import { createMcpRouter } from '@twiggy/mcp-server';
+import { createMcpRouter, type McpRouterOptions } from '@twiggy/mcp-server';
 import type { AppConfig } from './config.js';
 import { createAuthMiddleware } from './middleware/auth.js';
 import { errorHandler } from './middleware/error.js';
+import { createAuthRateLimiters } from './middleware/rate-limit.js';
 import { createAuthRouter } from './routes/auth.routes.js';
 import { createCartRouter } from './routes/cart.routes.js';
 import { createCatalogRouter } from './routes/catalog.routes.js';
@@ -31,7 +32,11 @@ export interface BuiltApp {
   };
 }
 
-export function createApp(config: AppConfig, store: DataStore): BuiltApp {
+export function createApp(
+  config: AppConfig,
+  store: DataStore,
+  mcpRouterOptions?: McpRouterOptions,
+): BuiltApp {
   const app = express();
 
   app.use(
@@ -40,14 +45,22 @@ export function createApp(config: AppConfig, store: DataStore): BuiltApp {
     }),
   );
 
+  app.set('trust proxy', config.nodeEnv === 'production' ? 1 : false);
+  app.use((req, res, next) => {
+    const origin = req.get('Origin');
+    if (origin && !config.corsOrigins.includes(origin)) {
+      res.status(403).json({
+        error: { code: 'CORS_ORIGIN_DENIED', message: 'Origin is not allowed.' },
+      });
+      return;
+    }
+    next();
+  });
+
   app.use(
     cors({
       origin: (origin, cb) => {
-        if (!origin) return cb(null, true);
-        if (config.corsOrigins.includes('*') || config.corsOrigins.includes(origin)) {
-          return cb(null, true);
-        }
-        return cb(null, true);
+        cb(null, Boolean(origin && config.corsOrigins.includes(origin)));
       },
       credentials: true,
       exposedHeaders: ['mcp-session-id'],
@@ -70,20 +83,29 @@ export function createApp(config: AppConfig, store: DataStore): BuiltApp {
   );
   const genieService = new GenieAgentService(config, gateway, catalogService, cartService);
   const { requireAuth, optionalAuth } = createAuthMiddleware(authService, store);
+  const authRateLimiters = createAuthRateLimiters(config);
 
   // Health checks (root + /api)
-  app.use(createHealthRouter(store));
-  app.use('/api', createHealthRouter(store));
+  const healthRouter = createHealthRouter(
+    store,
+    {
+      provider: config.genieProvider,
+      model: config.genieProvider === 'gemini' ? config.geminiModel : 'deterministic-mcp-planner',
+    },
+    config.nodeEnv,
+  );
+  app.use(healthRouter);
+  app.use('/api', healthRouter);
 
   // REST Commerce API
-  app.use('/api', createAuthRouter(authService, requireAuth));
+  app.use('/api', createAuthRouter(authService, requireAuth, authRateLimiters));
   app.use('/api', createCatalogRouter(catalogService, optionalAuth));
   app.use('/api', createCartRouter(cartService, requireAuth));
   app.use('/api', createOrderRouter(orderService, requireAuth));
   app.use('/api', createGenieRouter(genieService, requireAuth));
 
   // Genuine Streamable HTTP MCP endpoint mounted at /mcp for single-service deployment (e.g. Render)
-  app.use('/mcp', createMcpRouter(gateway));
+  app.use('/mcp', createMcpRouter(gateway, mcpRouterOptions));
 
   // 404 handler
   app.use((_req, res) => {

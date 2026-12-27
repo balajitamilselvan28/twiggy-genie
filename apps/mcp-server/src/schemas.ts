@@ -38,7 +38,6 @@ export const PreviewOrderInputShape = {
 
 export const PlaceOrderInputShape = {
   confirmationId: z.string().trim().min(8).max(128).describe('Exact confirmationId returned by preview_order for the current cart'),
-  highValueConfirmed: z.boolean().optional().describe('Must be true when order total exceeds INR 2,000 and user explicitly approved'),
 };
 
 export const TrackOrderInputShape = {

@@ -19,7 +19,11 @@ async function main() {
       apiUrl: `http://localhost:${config.port}/api`,
       mcpUrl: `http://localhost:${config.port}/mcp`,
       storeMode: store.mode,
-      genieMode: config.openaiApiKey ? `openai:${config.openaiModel}` : 'deterministic-local-planner',
+      genieMode:
+        config.genieProvider === 'gemini'
+          ? `gemini:${config.geminiModel}`
+          : 'deterministic-local-planner',
+      mcpTransport: config.genieProvider === 'gemini' ? 'streamable-http' : 'in-memory',
     });
   });
 }

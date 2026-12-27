@@ -8,10 +8,14 @@ import {
 import type { AuthService } from '../services/auth.service.js';
 import { toAuthUserDTO } from '../services/auth.service.js';
 
-export function createAuthRouter(authService: AuthService, requireAuth: RequestHandler): Router {
+export function createAuthRouter(
+  authService: AuthService,
+  requireAuth: RequestHandler,
+  rateLimiters: { auth: RequestHandler; evalToken: RequestHandler },
+): Router {
   const router = Router();
 
-  router.post('/auth/signup', async (req, res, next) => {
+  router.post('/auth/signup', rateLimiters.auth, async (req, res, next) => {
     try {
       const input = SignupSchema.parse(req.body);
       const result = await authService.signup(input);
@@ -21,7 +25,7 @@ export function createAuthRouter(authService: AuthService, requireAuth: RequestH
     }
   });
 
-  router.post('/auth/login', async (req, res, next) => {
+  router.post('/auth/login', rateLimiters.auth, async (req, res, next) => {
     try {
       const input = LoginSchema.parse(req.body);
       const result = await authService.login(input);
@@ -36,7 +40,7 @@ export function createAuthRouter(authService: AuthService, requireAuth: RequestH
    * Input: { diet, allergens, city, budget }
    * Output: { token: "..." }
    */
-  router.post('/eval/token', async (req, res, next) => {
+  router.post('/eval/token', rateLimiters.evalToken, async (req, res, next) => {
     try {
       const input = EvalTokenSchema.parse(req.body);
       const { token } = await authService.createEvalToken(input);

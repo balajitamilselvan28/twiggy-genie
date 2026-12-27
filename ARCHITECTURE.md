@@ -8,7 +8,7 @@ flowchart LR
   ExtMCP["External AI / MCP Inspector"] -->|"Streamable HTTP /mcp + Bearer JWT"| MCP["Twiggy MCP Server (apps/mcp-server)"]
   ExtMCP -->|"Streamable HTTP /mcp + Bearer JWT"| API
   MCP -->|"HTTP + Forwarded Bearer JWT"| API
-  API -->|"Official MCP SDK Client (InMemoryTransport)"| GenieMCP["Twiggy McpServer (8 tools)"]
+  API -->|"Gemini function calls via official MCP Client + Streamable HTTP /mcp"| GenieMCP["Twiggy McpServer (8 tools)"]
   GenieMCP --> Services["Domain Services (Auth, Catalog, Cart, Order)"]
   API --> Services
   Services --> DB[("PostgreSQL (Prisma ORM)")]
@@ -53,3 +53,23 @@ Elapsed time since `order.placedAt` divided by `ORDER_STAGE_SECONDS` determinist
 ### 6. Genie Conversation State Machine
 Explicit states: `IDLE`, `CLARIFYING`, `DISCOVERING`, `RECOMMENDING`, `CART_BUILDING`, `AWAITING_CONFIRMATION`, `AWAITING_HIGH_VALUE_APPROVAL`, `ORDER_PLACED`, `REFUSED`.
 Any cart mutation immediately invalidates the active `pendingPreview` and returns state to `CART_BUILDING`, ensuring stale approvals cannot authorize modified carts.
+
+### 7. Explicit Order Approval
+- `preview_order` creates a time-limited confirmation bound to the authenticated user, cart snapshot hash, and final payable amount in paise.
+- The frontend separately records standard approval through the authenticated Commerce API. This action is not exposed as an MCP tool or Gemini function.
+- Orders above ₹2,000 require a distinct renewed approval bound to the same confirmation and amount.
+- Placement atomically consumes only an approved confirmation, rechecks the current cart and amount, and rejects expired, invalidated, changed, or previously consumed confirmations.
+
+### 8. Gemini Provider & MCP Tool Loop
+- `apps/api` uses Google's official `@google/genai` SDK with the verified stable `gemini-3.6-flash` model and Gemini function declarations for the same eight MCP tools.
+- Function calls run through the official MCP SDK client over authenticated Streamable HTTP to `MCP_SERVER_URL` (by default, the API's mounted `/mcp`). The bearer token is forwarded for every tool call; existing MCP user isolation and service-level guardrails remain authoritative.
+- Provider requests disable opaque SDK retries and use at most two explicit retries for transient 503, rate-limit, and network errors, with bounded exponential backoff and jitter. Quota exhaustion, invalid requests, and malformed function-call responses are not retried; diagnostics record only sanitized stage/status/code/retry metadata.
+- Gemini function responses retain untrusted-data framing. Provider failures are surfaced as provider errors and never trigger local-planner execution.
+- `GENIE_PROVIDER=local-planner` explicitly selects the deterministic offline planner, which uses the in-memory MCP transport; it is not an automatic provider fallback.
+
+### 9. Local Readiness & Runtime Boundaries
+- API and standalone MCP CORS use explicit `CORS_ORIGINS`; production rejects missing, wildcard, non-HTTPS, or non-origin entries. The API rate-limits signup/login and evaluation-token creation, and trusts one proxy hop in production for client IPs.
+- MCP session state and the current rate-limit counters are process-local. MCP sessions expire after an idle TTL and are closed during cleanup. Horizontal scaling requires shared state or an intentional sticky-routing design.
+- The evaluation CLI refuses production or PostgreSQL-backed APIs before creating test users, checks the selected provider, and writes unique timestamped reports with partial-failure details while preserving existing reports.
+- Genie frontend state is scoped to the current authenticated user; changing account/logout discards the prior workspace and aborts an active chat stream.
+- Order cancellation uses an atomic conditional state transition with status-history insertion in the same PostgreSQL transaction; only `PLACED` and `ACCEPTED` orders can be cancelled.

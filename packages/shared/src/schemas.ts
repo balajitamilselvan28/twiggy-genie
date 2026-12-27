@@ -30,10 +30,15 @@ export const UpdateProfileSchema = z.object({
   budget: z.number().finite().min(0).max(100000).optional(),
 });
 
+const NO_CONTROL_CHARS_REGEX = /^[^\u0000-\u001F\u007F]+$/;
+
 export const EvalTokenSchema = z.object({
   diet: DietSchema,
-  allergens: z.array(z.string().trim().min(1).max(40)).max(20).default([]),
-  city: z.string().trim().min(1).max(80),
+  allergens: z
+    .array(z.string().regex(NO_CONTROL_CHARS_REGEX, 'Invalid characters').trim().min(1).max(40))
+    .max(20)
+    .default([]),
+  city: z.string().regex(NO_CONTROL_CHARS_REGEX, 'Invalid city characters').trim().min(1).max(80),
   budget: z.number().finite().positive().max(100000).default(500),
 });
 
@@ -84,7 +89,10 @@ export const PreviewOrderSchema = z
 
 export const PlaceOrderSchema = z.object({
   confirmationId: z.string().trim().min(8).max(128),
-  highValueConfirmed: z.boolean().optional(),
+});
+
+export const OrderApprovalSchema = z.object({
+  step: z.enum(['standard', 'high_value']),
 });
 
 export const CancelOrderSchema = z

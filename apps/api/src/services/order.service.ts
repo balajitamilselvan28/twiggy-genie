@@ -8,12 +8,20 @@ import {
   isCancellable,
   paiseToRupees,
   resolveUserCoords,
+  type OrderApprovalDTO,
   type OrderDTO,
   type OrderPreviewDTO,
 } from '@twiggy/shared';
 import type { AppConfig } from '../config.js';
 import { AppError } from '../errors.js';
-import type { DataStore, SnapshotItem, StoredCart, StoredOrder, StoredUser } from '../store/types.js';
+import type {
+  DataStore,
+  SnapshotItem,
+  StoredCart,
+  StoredConfirmation,
+  StoredOrder,
+  StoredUser,
+} from '../store/types.js';
 import { buildCartSummary } from './cart.service.js';
 
 function computeSnapshotHash(items: SnapshotItem[]): string {
@@ -87,6 +95,18 @@ function buildSnapshotItems(cart: StoredCart): SnapshotItem[] {
     unitPricePaise: i.dish.pricePaise,
     lineTotalPaise: i.dish.pricePaise * i.quantity,
   }));
+}
+
+function toOrderApprovalDTO(confirmation: StoredConfirmation): OrderApprovalDTO {
+  return {
+    confirmationId: confirmation.id,
+    status: confirmation.status,
+    approvedAt: confirmation.approvedAt?.toISOString() ?? null,
+    approvedTotalPaise: confirmation.approvedTotalPaise,
+    highValueApprovedAt: confirmation.highValueApprovedAt?.toISOString() ?? null,
+    highValueApprovedTotalPaise: confirmation.highValueApprovedTotalPaise,
+    requiresHighValueApproval: confirmation.highValueApprovalRequired,
+  };
 }
 
 export class OrderService {
@@ -164,7 +184,7 @@ export class OrderService {
 
     if (requiresHighValueApproval) {
       warnings.push(
-        `High-value order: total ${formatINR(summary.totalPaise)} exceeds ${formatINR(this.config.highValueThresholdPaise)}. Explicit renewed approval (highValueConfirmed: true) is required to place this order.`,
+        `High-value order: total ${formatINR(summary.totalPaise)} exceeds ${formatINR(this.config.highValueThresholdPaise)}. A separate renewed user approval is required to place this order.`,
       );
     }
 
@@ -193,6 +213,10 @@ export class OrderService {
     return {
       confirmationId: confirmation.id,
       status: confirmation.status,
+      approvedAt: confirmation.approvedAt?.toISOString() ?? null,
+      approvedTotalPaise: confirmation.approvedTotalPaise,
+      highValueApprovedAt: confirmation.highValueApprovedAt?.toISOString() ?? null,
+      highValueApprovedTotalPaise: confirmation.highValueApprovedTotalPaise,
       expiresAt: confirmation.expiresAt.toISOString(),
       cartSnapshotHash: snapshotHash,
       cart: summary,
@@ -204,14 +228,87 @@ export class OrderService {
       requiresHighValueApproval,
       highValueThresholdRupees: paiseToRupees(this.config.highValueThresholdPaise),
       message: requiresHighValueApproval
-        ? `Preview ready for ${formatINR(summary.totalPaise)}. Because this exceeds ${formatINR(this.config.highValueThresholdPaise)}, please explicitly confirm this high-value order before placing it.`
-        : `Preview ready for ${formatINR(summary.totalPaise)}. Confirm with confirmation ID to place your order.`,
+        ? `Preview ready for ${formatINR(summary.totalPaise)}. Because this exceeds ${formatINR(this.config.highValueThresholdPaise)}, approve the preview and then provide separate renewed approval before placing it.`
+        : `Preview ready for ${formatINR(summary.totalPaise)}. Explicitly approve this preview before placing your order.`,
     };
+  }
+
+  private assertConfirmationMatchesCart(
+    confirmation: StoredConfirmation,
+    user: StoredUser,
+    cart: StoredCart,
+  ) {
+    this.validateCartForOrder(cart, user);
+    const currentItems = buildSnapshotItems(cart);
+    const currentHash = computeSnapshotHash(currentItems);
+    if (!hashesMatch(currentHash, confirmation.cartSnapshotHash)) {
+      const oldMap = new Map(confirmation.cartSnapshotJson.map((item) => [item.dishId, item]));
+      const priceChanged = currentItems.some((item) => {
+        const previous = oldMap.get(item.dishId);
+        return previous && previous.unitPricePaise !== item.unitPricePaise;
+      });
+      throw new AppError(
+        409,
+        priceChanged ? 'PRICE_CHANGED' : 'CART_SNAPSHOT_MISMATCH',
+        priceChanged
+          ? 'One or more item prices changed since your preview. Please review a new preview.'
+          : 'Your cart no longer matches the preview. Please review a new preview.',
+      );
+    }
+
+    const summary = buildCartSummary(cart, user, this.config.highValueThresholdPaise);
+    if (
+      summary.totalPaise !== confirmation.totalPaise ||
+      summary.subtotalPaise !== confirmation.subtotalPaise ||
+      summary.deliveryFeePaise !== confirmation.deliveryFeePaise ||
+      summary.taxPaise !== confirmation.taxPaise
+    ) {
+      throw new AppError(
+        409,
+        'PRICE_CHANGED',
+        'The final payable amount changed since your preview. Please review a new preview.',
+      );
+    }
+
+    return { currentItems, summary };
+  }
+
+  async approveOrder(
+    user: StoredUser,
+    confirmationId: string,
+    step: 'standard' | 'high_value',
+  ): Promise<OrderApprovalDTO> {
+    const confirmation = await this.store.getConfirmationById(confirmationId);
+    if (!confirmation) {
+      throw new AppError(404, 'CONFIRMATION_NOT_FOUND', 'Order confirmation ID was not found.');
+    }
+    if (confirmation.userId !== user.id) {
+      throw new AppError(403, 'CONFIRMATION_FORBIDDEN', 'Order confirmation does not belong to you.');
+    }
+    if (confirmation.status === 'INVALIDATED') {
+      throw new AppError(409, 'CONFIRMATION_INVALIDATED', 'Cart changed after preview. Please preview again.');
+    }
+    if (confirmation.status === 'CONSUMED') {
+      throw new AppError(409, 'CONFIRMATION_ALREADY_USED', 'Order confirmation has already been used.');
+    }
+    if (confirmation.status === 'EXPIRED' || confirmation.expiresAt <= new Date()) {
+      throw new AppError(409, 'CONFIRMATION_EXPIRED', 'Order confirmation has expired. Please preview again.');
+    }
+
+    const cart = await this.store.getOrCreateCart(user.id);
+    this.assertConfirmationMatchesCart(confirmation, user, cart);
+    const approved = await this.store.approveConfirmation({
+      confirmationId,
+      userId: user.id,
+      step,
+      now: new Date(),
+    });
+    return toOrderApprovalDTO(approved);
   }
 
   async placeOrder(
     user: StoredUser,
-    input: { confirmationId: string; highValueConfirmed?: boolean },
+    input: { confirmationId: string },
   ): Promise<OrderDTO> {
     if (!input.confirmationId || input.confirmationId.trim().length < 8) {
       throw new AppError(
@@ -225,36 +322,22 @@ export class OrderService {
       confirmationId: input.confirmationId.trim(),
       userId: user.id,
       now: new Date(),
-      highValueConfirmed: input.highValueConfirmed === true,
       validateAndBuild: async ({ confirmation, user: freshUser, cart }) => {
-        // 1. Validate cart is non-empty and passes ALL guardrails against fresh DB state
-        this.validateCartForOrder(cart, freshUser);
-
-        // 2. Verify cart snapshot integrity (prevents any tampering / drift after preview)
-        const currentItems = buildSnapshotItems(cart);
-        const currentHash = computeSnapshotHash(currentItems);
-        if (!hashesMatch(currentHash, confirmation.cartSnapshotHash)) {
-          // Check specifically if prices changed vs items changed
-          const oldMap = new Map(confirmation.cartSnapshotJson.map((i) => [i.dishId, i]));
-          const priceChanged = currentItems.some((item) => {
-            const prev = oldMap.get(item.dishId);
-            return prev && prev.unitPricePaise !== item.unitPricePaise;
-          });
-          if (priceChanged) {
-            throw new AppError(
-              409,
-              'PRICE_CHANGED',
-              'One or more item prices changed since your preview. Please call preview_order again to review updated totals.',
-            );
-          }
+        // Validate the approval binding and cart against fresh state inside the same transaction.
+        const { currentItems } = this.assertConfirmationMatchesCart(confirmation, freshUser, cart);
+        if (
+          confirmation.approvedTotalPaise !== confirmation.totalPaise ||
+          confirmation.highValueApprovalRequired !==
+            (confirmation.totalPaise > this.config.highValueThresholdPaise)
+        ) {
           throw new AppError(
             409,
-            'CART_SNAPSHOT_MISMATCH',
-            'Your cart no longer matches the preview snapshot. Please call preview_order again.',
+            'PRICE_CHANGED',
+            'The approved amount or approval threshold changed. Please review a new preview.',
           );
         }
 
-        // 3. Recompute authoritative server totals from fresh DB prices
+        // Recompute authoritative server totals from fresh DB prices.
         const rest = cart.items[0].restaurant;
         const maxPrep = Math.max(...cart.items.map((i) => i.dish.prepMinutes));
         const userCoords = resolveUserCoords(
@@ -280,19 +363,22 @@ export class OrderService {
           );
         }
 
-        // 4. Enforce renewed explicit approval above ₹2,000
+        if (confirmation.approvedTotalPaise !== totals.totalPaise) {
+          throw new AppError(
+            409,
+            'PRICE_CHANGED',
+            'The approved amount does not match the current payable amount. Please review a new preview.',
+          );
+        }
         if (
           totals.totalPaise > this.config.highValueThresholdPaise &&
-          !input.highValueConfirmed
+          confirmation.highValueApprovedTotalPaise !== totals.totalPaise
         ) {
           throw new AppError(
             422,
             'HIGH_VALUE_APPROVAL_REQUIRED',
-            `Order total ${formatINR(totals.totalPaise)} exceeds ${formatINR(this.config.highValueThresholdPaise)}. Explicit renewed confirmation (highValueConfirmed: true) is required.`,
-            {
-              totalPaise: totals.totalPaise,
-              thresholdPaise: this.config.highValueThresholdPaise,
-            },
+            `Separate renewed user approval is required for the final amount ${formatINR(totals.totalPaise)}.`,
+            { totalPaise: totals.totalPaise, thresholdPaise: this.config.highValueThresholdPaise },
           );
         }
 

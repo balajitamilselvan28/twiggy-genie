@@ -20,14 +20,17 @@ import { Navbar } from '@/components/Navbar';
 import { CartPanel } from '@/components/CartPanel';
 import { OrderPreviewCard } from '@/components/OrderPreviewCard';
 import { ToolTracePanel } from '@/components/ToolTracePanel';
+import { AccountScope } from '@/lib/account-scope';
 import { useAuth } from '@/lib/auth';
 import {
   apiRequest,
+  ApiError,
   formatINR,
   MCP_URL,
   streamGenieChat,
   type CartSummary,
   type Dish,
+  type OrderApproval,
   type Order,
   type OrderPreview,
   type Restaurant,
@@ -51,6 +54,15 @@ const SUGGESTIONS = [
 ];
 
 export default function HomePage() {
+  const { user } = useAuth();
+  return (
+    <AccountScope accountId={user?.id ?? null}>
+      <HomePageContent />
+    </AccountScope>
+  );
+}
+
+function HomePageContent() {
   const { user, token, loading, createDemoSession } = useAuth();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
@@ -68,6 +80,15 @@ export default function HomePage() {
   const [busyAction, setBusyAction] = useState(false);
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
+  const chatAbortController = useRef<AbortController | null>(null);
+
+  useEffect(
+    () => () => {
+      chatAbortController.current?.abort();
+      chatAbortController.current = null;
+    },
+    [],
+  );
 
   const showToast = useCallback((type: 'ok' | 'err', text: string) => {
     setToast({ type, text });
@@ -191,14 +212,43 @@ export default function HomePage() {
     }
   };
 
-  const handleConfirmOrder = async (confirmationId: string, highValueConfirmed: boolean) => {
+  const handleConfirmOrder = async (
+    confirmationId: string,
+    action: 'standard' | 'high_value' | 'place',
+  ) => {
     if (!token) return;
     setBusyAction(true);
     try {
+      if (action === 'standard' || action === 'high_value') {
+        const { approval } = await apiRequest<{ approval: OrderApproval }>(
+          `/api/orders/confirmations/${encodeURIComponent(confirmationId)}/approve`,
+          { method: 'POST', token, body: { step: action } },
+        );
+        setPreview((current) =>
+          current?.confirmationId === confirmationId
+            ? {
+                ...current,
+                status: approval.status,
+                approvedAt: approval.approvedAt,
+                approvedTotalPaise: approval.approvedTotalPaise,
+                highValueApprovedAt: approval.highValueApprovedAt,
+                highValueApprovedTotalPaise: approval.highValueApprovedTotalPaise,
+              }
+            : current,
+        );
+        if (action === 'standard' && approval.requiresHighValueApproval) {
+          showToast(
+            'ok',
+            `Preview approved. Please renew approval for ${formatINR(approval.approvedTotalPaise ?? 0)}.`,
+          );
+          return;
+        }
+      }
+
       const res = await apiRequest<{ order: Order }>('/api/orders', {
         method: 'POST',
         token,
-        body: { confirmationId, highValueConfirmed },
+        body: { confirmationId },
       });
       setLastOrder(res.order);
       setPreview(null);
@@ -215,6 +265,18 @@ export default function HomePage() {
         },
       ]);
     } catch (err) {
+      if (
+        err instanceof ApiError &&
+        [
+          'CONFIRMATION_EXPIRED',
+          'CONFIRMATION_INVALIDATED',
+          'CONFIRMATION_ALREADY_USED',
+          'CART_SNAPSHOT_MISMATCH',
+          'PRICE_CHANGED',
+        ].includes(err.code)
+      ) {
+        setPreview(null);
+      }
       showToast('err', err instanceof Error ? err.message : 'Order failed');
     } finally {
       setBusyAction(false);
@@ -238,6 +300,8 @@ export default function HomePage() {
       { id: botMsgId, role: 'assistant', content: '' },
     ]);
     setStreaming(true);
+    const abortController = new AbortController();
+    chatAbortController.current = abortController;
 
     try {
       let accumulated = '';
@@ -247,6 +311,7 @@ export default function HomePage() {
         token,
         message: text,
         conversationId,
+        signal: abortController.signal,
         onEvent: (type, data) => {
           const payload = data as Record<string, unknown>;
           if (type === 'state') {
@@ -272,6 +337,7 @@ export default function HomePage() {
             });
           } else if (type === 'cart_updated') {
             setCart(payload as unknown as CartSummary);
+            setPreview(null);
           } else if (type === 'preview_created') {
             setPreview(payload as unknown as OrderPreview);
             setSideTab('cart');
@@ -303,6 +369,9 @@ export default function HomePage() {
         ),
       );
     } finally {
+      if (chatAbortController.current === abortController) {
+        chatAbortController.current = null;
+      }
       setStreaming(false);
     }
   };
@@ -523,6 +592,7 @@ export default function HomePage() {
               <>
                 {preview && (
                   <OrderPreviewCard
+                    key={preview.confirmationId}
                     preview={preview}
                     busy={busyAction}
                     onConfirm={handleConfirmOrder}

@@ -133,6 +133,21 @@ async function main() {
   if (!confirmationId) throw new Error('preview_order did not return a confirmation ID');
   console.log('4. All 8 MCP tools were called successfully');
 
+  const approvalResponse = await fetch(
+    `${API_URL}/api/orders/confirmations/${encodeURIComponent(confirmationId)}/approve`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ step: 'standard' }),
+    },
+  );
+  if (!approvalResponse.ok) {
+    throw new Error(`Authenticated user approval failed: ${approvalResponse.status}`);
+  }
+
   const placed = await callTool(8, 'place_order', { confirmationId });
   const orderId = placed.result.structuredContent.order.id;
   console.log('5. Order placed:', orderId, placed.result.structuredContent.order.status);

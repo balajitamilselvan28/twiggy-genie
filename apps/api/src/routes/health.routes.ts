@@ -1,7 +1,11 @@
 import { Router } from 'express';
 import type { DataStore } from '../store/types.js';
 
-export function createHealthRouter(store: DataStore): Router {
+export function createHealthRouter(
+  store: DataStore,
+  agent: { provider: 'gemini' | 'local-planner'; model: string },
+  environment: string,
+): Router {
   const router = Router();
 
   router.get('/health', async (_req, res, next) => {
@@ -11,6 +15,8 @@ export function createHealthRouter(store: DataStore): Router {
         status: 'ok',
         service: 'twiggy-commerce-api',
         database: db,
+        agent,
+        environment,
         timestamp: new Date().toISOString(),
       });
     } catch (err) {

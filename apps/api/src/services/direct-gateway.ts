@@ -133,7 +133,7 @@ export class DirectCommerceGateway implements CommerceGateway {
     }
   }
 
-  async placeOrder(token: string, params: { confirmationId: string; highValueConfirmed?: boolean }) {
+  async placeOrder(token: string, params: { confirmationId: string }) {
     try {
       const user = await this.resolveUser(token);
       const order = await this.orderService.placeOrder(user, params);

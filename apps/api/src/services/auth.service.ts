@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import {
+  createLogger,
   normalizeAllergens,
   normalizeDiet,
   rupeesToPaise,
@@ -11,6 +12,8 @@ import {
 import type { AppConfig } from '../config.js';
 import { AppError } from '../errors.js';
 import type { DataStore, StoredUser } from '../store/types.js';
+
+const logger = createLogger('auth-service');
 
 export interface JwtPayload {
   sub: string;
@@ -50,8 +53,9 @@ export class AuthService {
       isEvalUser: user.isEvalUser,
       jti: crypto.randomUUID(),
     };
+    const expiresIn = user.isEvalUser ? this.config.evalTokenExpiresIn : this.config.jwtExpiresIn;
     return jwt.sign(payload, this.config.jwtSecret, {
-      expiresIn: this.config.jwtExpiresIn as jwt.SignOptions['expiresIn'],
+      expiresIn: expiresIn as jwt.SignOptions['expiresIn'],
       issuer: 'twiggy-genie',
       audience: 'twiggy-genie-clients',
     });
@@ -148,6 +152,13 @@ export class AuthService {
         allergens: normalizeAllergens(input.allergens),
         defaultBudgetPaise: rupeesToPaise(input.budget),
       },
+    });
+
+    logger.info('Evaluation user token issued', {
+      userId: user.id,
+      city: user.profile.city,
+      diet: user.profile.diet,
+      allergenCount: user.profile.allergens.length,
     });
 
     return { token: this.signToken(user) };

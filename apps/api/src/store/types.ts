@@ -105,6 +105,10 @@ export interface StoredConfirmation {
   totalPaise: number;
   highValueApprovalRequired: boolean;
   status: ConfirmationStatus;
+  approvedAt: Date | null;
+  approvedTotalPaise: number | null;
+  highValueApprovedAt: Date | null;
+  highValueApprovedTotalPaise: number | null;
   expiresAt: Date;
   usedAt: Date | null;
   createdAt: Date;
@@ -203,6 +207,13 @@ export interface CreateConfirmationInput {
   expiresAt: Date;
 }
 
+export interface ApproveConfirmationInput {
+  confirmationId: string;
+  userId: string;
+  step: 'standard' | 'high_value';
+  now: Date;
+}
+
 export interface DataStore {
   readonly mode: 'postgresql' | 'in-memory';
   healthCheck(): Promise<{ ok: boolean; mode: string; restaurants: number; dishes: number }>;
@@ -220,7 +231,7 @@ export interface DataStore {
   getDishWithRestaurant(dishId: string): Promise<{ dish: StoredDish; restaurant: StoredRestaurant } | null>;
   listAllDishesWithRestaurant(city?: string): Promise<Array<{ dish: StoredDish; restaurant: StoredRestaurant }>>;
 
-  // Cart (every mutation invalidates pending confirmations for the user)
+  // Cart (every mutation invalidates pending and approved confirmations for the user)
   getOrCreateCart(userId: string): Promise<StoredCart>;
   upsertCartItem(userId: string, dishId: string, restaurantId: string, quantity: number, replaceCart?: boolean): Promise<StoredCart>;
   setCartItemQuantity(userId: string, dishId: string, quantity: number): Promise<StoredCart>;
@@ -228,18 +239,18 @@ export interface DataStore {
 
   // Confirmations
   createConfirmation(input: CreateConfirmationInput): Promise<StoredConfirmation>;
-  invalidatePendingConfirmations(userId: string): Promise<number>;
+  approveConfirmation(input: ApproveConfirmationInput): Promise<StoredConfirmation>;
+  invalidateActiveConfirmations(userId: string): Promise<number>;
   getConfirmationById(confirmationId: string): Promise<StoredConfirmation | null>;
 
   /**
-   * Atomically verifies ownership, status=PENDING, non-expiration, consumes confirmation exactly once,
+   * Atomically verifies ownership, approval state, non-expiration, consumes confirmation exactly once,
    * runs validator callback against fresh state, creates order + items + history, and clears cart.
    */
   consumeConfirmationAndPlaceOrder(params: {
     confirmationId: string;
     userId: string;
     now: Date;
-    highValueConfirmed: boolean;
     validateAndBuild: (ctx: {
       confirmation: StoredConfirmation;
       user: StoredUser;

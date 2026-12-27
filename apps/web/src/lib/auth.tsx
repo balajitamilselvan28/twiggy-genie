@@ -1,6 +1,6 @@
 'use client';
 
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { apiRequest, type AuthUser, type DietType } from './api';
 
 interface AuthContextValue {
@@ -20,16 +20,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [loading, setLoading] = useState(true);
+  const requestGeneration = useRef(0);
 
   const loadUser = useCallback(async (jwt: string) => {
+    const generation = ++requestGeneration.current;
     try {
       const data = await apiRequest<{ user: AuthUser }>('/api/auth/me', { token: jwt });
+      if (generation !== requestGeneration.current) return false;
+      localStorage.setItem(TOKEN_KEY, jwt);
       setToken(jwt);
       setUser(data.user);
+      return true;
     } catch {
+      if (generation !== requestGeneration.current) return false;
       localStorage.removeItem(TOKEN_KEY);
       setToken(null);
       setUser(null);
+      return false;
     }
   }, []);
 
@@ -43,6 +50,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [loadUser]);
 
   const setSession = useCallback((jwt: string, nextUser: AuthUser) => {
+    requestGeneration.current++;
     localStorage.setItem(TOKEN_KEY, jwt);
     setToken(jwt);
     setUser(nextUser);
@@ -55,6 +63,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const createDemoSession = useCallback(
     async (opts?: { diet?: DietType; allergens?: string[]; city?: string; budget?: number }) => {
+      const generation = ++requestGeneration.current;
       const { token: freshToken } = await apiRequest<{ token: string }>('/api/eval/token', {
         method: 'POST',
         body: {
@@ -64,13 +73,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           budget: opts?.budget ?? 500,
         },
       });
+      if (generation !== requestGeneration.current) return;
       await loadUser(freshToken);
-      localStorage.setItem(TOKEN_KEY, freshToken);
     },
     [loadUser],
   );
 
   const logout = useCallback(() => {
+    requestGeneration.current++;
     localStorage.removeItem(TOKEN_KEY);
     setToken(null);
     setUser(null);

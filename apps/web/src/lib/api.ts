@@ -104,6 +104,10 @@ export interface CartSummary {
 export interface OrderPreview {
   confirmationId: string;
   status: string;
+  approvedAt: string | null;
+  approvedTotalPaise: number | null;
+  highValueApprovedAt: string | null;
+  highValueApprovedTotalPaise: number | null;
   expiresAt: string;
   cartSnapshotHash: string;
   cart: CartSummary;
@@ -115,6 +119,16 @@ export interface OrderPreview {
   requiresHighValueApproval: boolean;
   highValueThresholdRupees: number;
   message: string;
+}
+
+export interface OrderApproval {
+  confirmationId: string;
+  status: string;
+  approvedAt: string | null;
+  approvedTotalPaise: number | null;
+  highValueApprovedAt: string | null;
+  highValueApprovedTotalPaise: number | null;
+  requiresHighValueApproval: boolean;
 }
 
 export interface Order {
@@ -206,6 +220,7 @@ export async function streamGenieChat(params: {
   token: string;
   message: string;
   conversationId?: string;
+  signal?: AbortSignal;
   onEvent: (eventType: string, data: unknown) => void;
 }): Promise<void> {
   const res = await fetch(`${API_URL}/api/genie/chat`, {
@@ -215,6 +230,7 @@ export async function streamGenieChat(params: {
       Accept: 'text/event-stream',
       Authorization: `Bearer ${params.token}`,
     },
+    signal: params.signal,
     body: JSON.stringify({
       message: params.message,
       ...(params.conversationId ? { conversationId: params.conversationId } : {}),

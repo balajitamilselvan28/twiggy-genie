@@ -7,7 +7,7 @@ const LEVEL_RANK: Record<LogLevel, number> = {
   error: 40,
 };
 
-const REDACTED_KEYS = ['password', 'passwordHash', 'token', 'authorization', 'secret', 'apiKey', 'openaiApiKey'];
+const REDACTED_KEYS = ['password', 'passwordHash', 'token', 'authorization', 'secret', 'apiKey', 'geminiApiKey'];
 
 function redact(value: unknown, depth = 0): unknown {
   if (depth > 5 || value === null || value === undefined) return value;

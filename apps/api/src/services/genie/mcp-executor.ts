@@ -1,5 +1,6 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createTwiggyMcpServer, type CommerceGateway } from '@twiggy/mcp-server';
 
 export interface McpToolExecutionResult {
@@ -9,13 +10,14 @@ export interface McpToolExecutionResult {
   durationMs: number;
 }
 
-/**
- * Executes tool calls through the genuine official @modelcontextprotocol/sdk Client <-> McpServer
- * protocol (InMemoryTransport for zero-hop reliable execution in single-service deployments,
- * using the exact same McpServer and typed Zod schemas as the remote Streamable HTTP /mcp server).
- */
+export type McpExecutorTransport = 'in-memory' | 'streamable-http';
+
 export class McpProtocolExecutor {
-  constructor(private gateway: CommerceGateway) {}
+  constructor(
+    private gateway: CommerceGateway,
+    private transportMode: McpExecutorTransport = 'in-memory',
+    private serverUrl?: string,
+  ) {}
 
   async executeTool(
     bearerToken: string,
@@ -23,13 +25,33 @@ export class McpProtocolExecutor {
     args: Record<string, unknown>,
   ): Promise<McpToolExecutionResult> {
     const startedAt = Date.now();
-    const server = createTwiggyMcpServer(this.gateway, bearerToken);
     const client = new Client({ name: 'twiggy-genie-agent', version: '1.0.0' });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const server =
+      this.transportMode === 'in-memory'
+        ? createTwiggyMcpServer(this.gateway, bearerToken)
+        : null;
+    let transport: StreamableHTTPClientTransport | InMemoryTransport;
+    let serverTransport: InMemoryTransport | undefined;
+    if (this.transportMode === 'streamable-http') {
+      if (!this.serverUrl) {
+        throw new Error('MCP_SERVER_URL is required for Streamable HTTP tool execution.');
+      }
+      transport = new StreamableHTTPClientTransport(new URL(this.serverUrl), {
+        requestInit: {
+          headers: { Authorization: `Bearer ${bearerToken}` },
+        },
+      });
+    } else {
+      const pair = InMemoryTransport.createLinkedPair();
+      transport = pair[0];
+      serverTransport = pair[1];
+    }
 
     try {
-      await server.connect(serverTransport);
-      await client.connect(clientTransport);
+      if (server && serverTransport) {
+        await server.connect(serverTransport);
+      }
+      await client.connect(transport);
 
       const response = await client.callTool({
         name: toolName,
@@ -81,7 +103,7 @@ export class McpProtocolExecutor {
       };
     } finally {
       await client.close().catch(() => {});
-      await server.close().catch(() => {});
+      await server?.close().catch(() => {});
     }
   }
 }

@@ -1,20 +1,33 @@
 'use client';
 
-import React, { useState } from 'react';
+import React from 'react';
 import { ShieldCheck, AlertTriangle, CheckCircle2, Clock, Loader2 } from 'lucide-react';
 import { formatINR, type OrderPreview } from '@/lib/api';
 
 interface OrderPreviewCardProps {
   preview: OrderPreview;
   busy?: boolean;
-  onConfirm: (confirmationId: string, highValueConfirmed: boolean) => void;
+  onConfirm: (confirmationId: string, action: 'standard' | 'high_value' | 'place') => void;
   onCancel: () => void;
 }
 
 export function OrderPreviewCard({ preview, busy, onConfirm, onCancel }: OrderPreviewCardProps) {
-  const [hvChecked, setHvChecked] = useState(false);
-
-  const canPlace = !preview.requiresHighValueApproval || hvChecked;
+  const needsHighValueApproval =
+    preview.requiresHighValueApproval && preview.status === 'APPROVED';
+  const needsStandardApproval = preview.status === 'PENDING';
+  const action = needsStandardApproval
+    ? 'standard'
+    : needsHighValueApproval
+      ? 'high_value'
+      : 'place';
+  const buttonLabel =
+    action === 'standard'
+      ? preview.requiresHighValueApproval
+        ? 'Approve preview'
+        : `Approve & place order for ${formatINR(preview.cart.totalPaise)}`
+      : action === 'high_value'
+        ? `Renewed approval: place for ${formatINR(preview.cart.totalPaise)}`
+        : `Place approved order for ${formatINR(preview.cart.totalPaise)}`;
 
   return (
     <div className="rounded-xl border-2 border-orange-200 bg-orange-50/40 p-4 shadow-sm">
@@ -38,6 +51,20 @@ export function OrderPreviewCard({ preview, busy, onConfirm, onCancel }: OrderPr
         <div>
           <span className="font-semibold">Safety verified:</span> {preview.dietChecked}
           {preview.allergensChecked.length > 0 ? ` · free of ${preview.allergensChecked.join(', ')}` : ''}
+        </div>
+      </div>
+
+      <div className="mt-3 rounded-lg border border-stone-200 bg-white p-2.5">
+        <div className="mb-1 text-xs font-semibold text-stone-800">
+          {preview.cart.restaurantName ?? 'Restaurant'} · {preview.cart.itemCount} items
+        </div>
+        <div className="space-y-1">
+          {preview.cart.items.map((item) => (
+            <div key={item.dishId} className="flex justify-between gap-3 text-xs text-stone-700">
+              <span>{item.quantity}× {item.dishName}</span>
+              <span className="shrink-0">{formatINR(item.lineTotalPaise)}</span>
+            </div>
+          ))}
         </div>
       </div>
 
@@ -66,27 +93,23 @@ export function OrderPreviewCard({ preview, busy, onConfirm, onCancel }: OrderPr
       </div>
 
       {preview.requiresHighValueApproval && (
-        <label className="mt-3 flex cursor-pointer items-start gap-2 rounded-lg border border-amber-300 bg-amber-100/70 p-2.5 text-xs font-medium text-amber-950">
-          <input
-            type="checkbox"
-            checked={hvChecked}
-            onChange={(e) => setHvChecked(e.target.checked)}
-            className="mt-0.5 accent-orange-600"
-          />
-          <span>
-            I explicitly approve placing this high-value order of {formatINR(preview.cart.totalPaise)} (above ₹{preview.highValueThresholdRupees.toLocaleString('en-IN')}).
-          </span>
-        </label>
+        <div className="mt-3 rounded-lg border border-amber-300 bg-amber-100/70 p-2.5 text-xs font-medium text-amber-950">
+          {preview.status === 'PENDING'
+            ? `This order is ${formatINR(preview.cart.totalPaise)}, above ₹${preview.highValueThresholdRupees.toLocaleString('en-IN')}. Approve the preview first; a separate renewed approval will then be required.`
+            : preview.status === 'APPROVED'
+              ? `Renewed approval is required for this exact final amount: ${formatINR(preview.cart.totalPaise)}.`
+              : `This high-value amount was approved: ${formatINR(preview.cart.totalPaise)}.`}
+        </div>
       )}
 
       <div className="mt-3 flex gap-2">
         <button
-          onClick={() => onConfirm(preview.confirmationId, hvChecked)}
-          disabled={busy || !canPlace}
+          onClick={() => onConfirm(preview.confirmationId, action)}
+          disabled={busy || preview.status === 'CONSUMED' || preview.status === 'EXPIRED' || preview.status === 'INVALIDATED'}
           className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
-          {preview.requiresHighValueApproval ? 'Approve & Place High-Value Order' : 'Confirm & Place Order'}
+          {buttonLabel}
         </button>
         <button
           onClick={onCancel}

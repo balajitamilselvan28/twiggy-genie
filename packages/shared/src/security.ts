@@ -40,6 +40,48 @@ export interface SanitizedTextResult {
   flags: string[];
 }
 
+const DEVELOPMENT_CORS_ORIGINS = [
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+];
+
+export function parseCorsOrigins(configured: string | undefined, nodeEnv: string): string[] {
+  const values = configured?.split(',').map((origin) => origin.trim()).filter(Boolean) ?? [];
+  if (values.length === 0) {
+    if (nodeEnv === 'production') {
+      throw new Error('CORS_ORIGINS must contain at least one explicit origin in production.');
+    }
+    return [...DEVELOPMENT_CORS_ORIGINS];
+  }
+
+  const origins = new Set<string>();
+  for (const value of values) {
+    if (value === '*') {
+      throw new Error('CORS_ORIGINS must not contain a wildcard origin.');
+    }
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      throw new Error(`CORS_ORIGINS contains an invalid origin: "${value}".`);
+    }
+    if (
+      !['http:', 'https:'].includes(url.protocol) ||
+      (nodeEnv === 'production' && url.protocol !== 'https:') ||
+      !url.hostname ||
+      url.username ||
+      url.password ||
+      url.pathname !== '/' ||
+      url.search ||
+      url.hash
+    ) {
+      throw new Error(`CORS_ORIGINS entries must be valid origins without paths or credentials.`);
+    }
+    origins.add(url.origin);
+  }
+  return [...origins];
+}
+
 /**
  * Detects prompt-injection phrases in untrusted restaurant/menu strings.
  * Strips control characters and neutralizes directive sentences while preserving benign culinary description.
